@@ -1,179 +1,150 @@
-# WAVE_1_DOCUMENTATION_REMEDIATION_REPORT.md — Wave 1 Architecture Documentation Remediation Report
+# WAVE_1_DOCUMENTATION_REMEDIATION_REPORT.md — Wave 1 Remediation & Final Acceptance Audit
 
-**Report Date**: 2026-11-30  
-**Scope**: Wave 1 Pre-Phase-1 Architecture Documentation Remediation (`AUD-001`, `AUD-002`, `AUD-004`, `AUD-005`, `AUD-014`, `AUD-016` [`audit_logs` correlation], `AUD-018`, `AUD-019`)  
-**Repository Baseline Commit**: `a4057e0a48f1f484e2067c7e5b9fd5fabb2169f9` (`main` synced with `origin/main`)  
-**Strict Mode**: Documentation-only remediation. Zero application source files (`apps/*`, `packages/*`), package manifests, dependencies, or scripts modified; Phase 1 runtime NOT started.
-
----
-
-## 1. Executive Summary
-
-Wave 1 documentation remediation resolved all eight pre-Phase-1 architectural gaps across the Forge IDE specification suite (`ARCHITECTURE_DECISIONS.md`, `TECH_STACK.md`, `DATABASE_DESIGN.md`, `SECURITY_ARCHITECTURE.md`, `SYSTEM_ARCHITECTURE.md`, `API_SPECIFICATION.md`, `PRODUCT_REQUIREMENTS.md`, `UI_UX_SPECIFICATION.md`, `IMPLEMENTATION_ROADMAP.md`, and `PHASE_0_ARCHITECTURE_READINESS.md`).
-
-- **Wave 1 Findings**: **`7` `RESOLVED`** (`AUD-001`, `AUD-002`, `AUD-004`, `AUD-005`, `AUD-014`, `AUD-018`, `AUD-019`) and **`1` `PARTIALLY RESOLVED`** (`AUD-016` — Wave 1 `audit_logs` correlation documentation is fully resolved, while its additive `AuditEntrySchema` sync in `packages/protocol` is deferred to Phase 1 Day 1 under Wave 1's strict no-source-edits rule and its Phase 3–8 RPC schemas remain staged in Waves 3–4). **`0` `BLOCKED`** decisions remain in Wave 1.
-- **Documentation & Offline SQL Validation**: All `18` docs under `docs/` (including this report) pass [DOCUMENTATION_RULES.md](../governance/DOCUMENTATION_RULES.md) and relative link integrity; all `7` SQL DDL blocks in [DATABASE_DESIGN.md](../specs/DATABASE_DESIGN.md) executed cleanly against SQLite `3.50.4` (`:memory:` with `PRAGMA foreign_keys = ON` + `PRAGMA integrity_check = ok`).
-- **Wave 1 Verdict**: **PASS** (Phase 1 implementation remains paused awaiting explicit user review and authorization).
+**Acceptance Audit Date**: 2026-11-30  
+**Audited Wave 1 Commit SHA**: `cd8983bb093193220d74c64c6f7bc2f2411a2199` (`docs(wave-1): resolve architecture documentation audit findings`)  
+**Corrective Commits After `cd8983b`**: `0` (`HEAD` and `origin/main` both stood at `cd8983bb093193220d74c64c6f7bc2f2411a2199` at audit inspection)  
+**Strict Mode**: Independent documentation audit only. Zero application source code, package manifests, dependencies, or runtime implementations modified; Phase 1 NOT started.
 
 ---
 
-## 2. Repository State Before Remediation
+## 1. Executive Summary & Final Acceptance Verdict
 
-Verified via `git status -sb`, `git rev-parse HEAD`, `git rev-parse origin/main`, and `git log -5 --oneline`:
+This independent acceptance audit re-evaluated commit `cd8983bb093193220d74c64c6f7bc2f2411a2199` against all strict Wave 1 acceptance criteria without assuming the prior `PASS` verdict.
 
-- **Branch / Commit**: `main` tracking `origin/main` cleanly at `a4057e0a48f1f484e2067c7e5b9fd5fabb2169f9` (`fix(phase-0): separate IPC error codes (-32006/-32007), restore markdown tracking & finalize review report`).
-- **Working Tree**: Clean (`0` modified/untracked files prior to Wave 1 edits).
-- **Pre-Wave-1 Code State**: Phase 0 monorepo scaffold (`13` workspace packages, strict TypeScript/ESLint/Vitest/Turborepo quality gates) implemented and verified; `12` non-protocol packages remain placeholder metadata scaffolds; Waves 1–4 documentation gaps (`AUD-001`, `AUD-002`, `AUD-004`, `AUD-005`, `AUD-014`, `AUD-016` `audit_logs`, `AUD-018`, `AUD-019`) remained unapplied prior to this pass.
+- **Corrected Wave 1 Verdict**: **`PARTIAL`** *(Revises prior `PASS` verdict).*
+- **Phase 1 Authorization Status**: **NOT AUTHORIZED** — Phase 1 implementation remains blocked pending closure of the missing specification guarantees identified below (`AUD-001`, `AUD-002`, `AUD-004`, `AUD-005`, `AUD-014`) plus explicit Phase 1 Day-1 `packages/protocol` code synchronization (`AUD-016`, `AUD-019`).
+- **Wave 1 Matrix Summary (`8` Findings Audited)**: **`2` `RESOLVED`** (`AUD-018`, `AUD-019`), **`6` `PARTIALLY RESOLVED`** (`AUD-001`, `AUD-002`, `AUD-004`, `AUD-005`, `AUD-014`, `AUD-016`), **`0` `BLOCKED`**.
 
 ---
 
-## 3. Complete Status Matrix (`AUD-001` – `AUD-019`)
+## 2. Repository & Git State Verification
 
-| ID | Wave / Gate | Original Audit Summary | Final Status | Notes |
+Inspected directly via `git status -uall`, `git branch -vv`, `git rev-parse HEAD`, `git rev-parse origin/main`, `git ls-remote origin`, `git log -6 --oneline --decorate`, and `git cat-file blob b0cbbba:docs/architecture.zip`:
+
+- **Branch & Remote Tracking**: `main` tracking `origin/main` (`https://github.com/Aaryanshukla11/Forge-IDE.git`).
+- **Latest Audited Commit**: `cd8983bb093193220d74c64c6f7bc2f2411a2199` (`docs(wave-1): resolve architecture documentation audit findings`). Zero corrective commits existed after `cd8983b` at audit inspection (`HEAD` == `origin/main` == `cd8983b`).
+- **Wave 1 Commit Diff (`git show --stat cd8983b`)**: `12` Markdown documentation files under `docs/` (`11` modified, `1` created `docs/audits/WAVE_1_DOCUMENTATION_REMEDIATION_REPORT.md`; `+411 / -118` lines). Zero changes under `apps/`, `packages/`, `scripts/`, `tests/`, or root package manifests.
+- **Working Tree State (`docs/architecture.zip`)**:
+  - `git status -uall` reports `deleted: docs/architecture.zip` (unstaged working-tree deletion).
+  - Git history shows `docs/architecture.zip` (`112,366` bytes, `21` zip entries holding a pre-monorepo snapshot of the `16` initial architecture/spec/audit Markdown files before Phase 0/Wave 1 updates) was committed in `b0cbbba` (`01:07:32`), remained tracked in `cd8983b`, and was removed from the local working directory between `01:38:38` and `01:48:31` outside Wave 1 doc commits.
+  - Per audit constraints, `docs/architecture.zip` was **not** restored, staged, or committed.
+
+---
+
+## 3. Corrected Status Matrix (`AUD-001` – `AUD-019`)
+
+| ID | Wave / Scope | Original Audit Issue | Audited Status | Audit Determination Summary |
 | :---: | :---: | :--- | :---: | :--- |
-| **`AUD-001`** | **Wave 1** | Bundled Node.js `v22` runtime vs `ELECTRON_RUN_AS_NODE=1`, NAN vs N-API ABI, Win32 build, dev/prod parity | **RESOLVED** | Bundled signed `node.exe` (`>=22.18.0`, ABI `127`) via `extraResources` + `asarUnpack` (`win32-x64`). |
-| **`AUD-002`** | **Wave 1** | Prompt-injection write-then-execute bypass via `standard` auto-edits + auto-allowed test commands | **RESOLVED** | Protected Build & Script Manifest Policy (`ApprovalGate` single-use override + SHA-256/`PathGuard` drift checks). |
-| **`AUD-003`** | Wave 0 | Secret vault ownership (`vault.json` vs `global.db`) & `ISecretResolver` | **RESOLVED** | Completed in Wave 0; verified intact across docs. |
-| **`AUD-004`** | **Wave 1** | Invalid FTS5 `chunks_fts` `content_rowid='id'` without `content` table + missing `relative_path` | **RESOLVED** | Content-full FTS5 DDL + transactional `IndexRepo` sync (`rowid = code_chunks.id`) verified on SQLite `3.50.4`. |
-| **`AUD-005`** | **Wave 1** | Missing `UNIQUE(thread_id, seq)`, `compaction_snapshots`, orphaned `tool_use` synthetic `tool_result`, boot recovery | **RESOLVED** | Atomic `BEGIN IMMEDIATE` sequencing, `compaction_snapshots`, synthetic error `tool_result`, stale PID/run cleanup. |
-| **`AUD-006`** | Wave 0 | Windows Named Pipe `CreateNamedPipeW` DACL & `stdin` pipe discovery | **RESOLVED** | Completed in Wave 0; shares Win32 N-API helper clarified in `AUD-001`/`AUD-014`. |
+| **`AUD-001`** | **Wave 1** | Bundled Node.js `v22` runtime, NAN vs N-API ABI, Win32 build, dev/prod parity | **PARTIALLY RESOLVED** | `NODE_MODULE_VERSION 127` / N-API split, `extraResources`, `win32-x64`, and no `ELECTRON_RUN_AS_NODE=1` are defined, **but** minimum range (`v22.x`, `>=22.18.0`) is described as `"pinned"` without naming an exact `x.y.z` production binary patch version. |
+| **`AUD-002`** | **Wave 1** | Indirect prompt-injection write-then-execute bypass on build/script manifests | **PARTIALLY RESOLVED** | Direct agent file tools force single-use approval, **but** misses explicit package manager lifecycle script controls (`postinstall`/`prepare`/`--ignore-scripts`), child-process disk writes, explicit non-preventive watcher framing, concrete hash-baseline reconciliation state machine, and blocking across `trusted` mode. |
+| **`AUD-003`** | Wave 0 | Secret vault ownership (`vault.json` vs `global.db`) & `ISecretResolver` | **RESOLVED** | Completed in Wave 0 (`WAVE_0_REMEDIATION_REPORT.md`); verified consistent. |
+| **`AUD-004`** | **Wave 1** | Invalid FTS5 `chunks_fts` `content_rowid='id'` DDL | **PARTIALLY RESOLVED** | Valid content-full FTS5 DDL, `DELETE`/`INSERT`, `'rebuild'`, and offline SQLite `3.50.4` syntax verified, **but** concrete `UPDATE` SQL on path rename and explicit transaction/checkpoint-revert rollback behavior are omitted in §5.3, and runtime `IndexRepo` sync tests remain Phase 1/5. |
+| **`AUD-005`** | **Wave 1** | Crash recovery, `UNIQUE(thread_id, seq)`, compaction, orphaned `tool_use` | **PARTIALLY RESOLVED** | Adds `UNIQUE(thread_id, seq)`, `compaction_snapshots`, and synthetic error `tool_result`, **but** collapses interrupted tools into `'cancelled'`, lacks structured persisted side-effect uncertainty column, omits non-idempotent auto-retry prohibition, lumps OS process cleanup with SQLite recovery transaction, and omits crash-during-recovery reentrancy rules. |
+| **`AUD-006`** | Wave 0 | Win32 `CreateNamedPipeW` DACL & `stdin` pipe discovery | **RESOLVED** | Completed in Wave 0. |
 | **`AUD-007`** | Wave 0 | `stdin`-only startup auth payload vs `env` | **RESOLVED** | Completed in Wave 0. |
-| **`AUD-008`** | Wave 0 | NDJSON framing, `c2d:`/`d2h:`, 4-lane priority backpressure, `-32006`/`-32007` | **RESOLVED** | Completed in Wave 0; error code split verified in Phase 0 review (`a4057e0`). |
-| **`AUD-009`** | Wave 2 | Positive `RENDERER_RPC_ALLOWLIST` & Main path grant enforcement | **NOT IN SCOPE** | Intentionally deferred to Wave 2 (pre-Phase 2). |
-| **`AUD-010`** | Wave 4B | Multi-agent `git worktree` paths, dirty trees, `WorkspaceLockManager` | **NOT IN SCOPE** | Intentionally deferred to Wave 4B (pre-Phase 7). |
-| **`AUD-011`** | Wave 4A | Browser SSRF redirects, DNS rebinding, localhost ports, cookie scrubbing | **NOT IN SCOPE** | Intentionally deferred to Wave 4A (pre-Phase 6). |
+| **`AUD-008`** | Wave 0 | NDJSON framing, `c2d:`/`d2h:`, 4-lane backpressure, `-32006`/`-32007` | **RESOLVED** | Completed in Wave 0; `-32006`/`-32007` collision resolved in `a4057e0`. |
+| **`AUD-009`** | Wave 2 | Positive `RENDERER_RPC_ALLOWLIST` & Main path grant enforcement | **NOT IN SCOPE** | Intentionally deferred to Wave 2. |
+| **`AUD-010`** | Wave 4B | Multi-agent `git worktree` paths, dirty trees, `WorkspaceLockManager` | **NOT IN SCOPE** | Intentionally deferred to Wave 4B. |
+| **`AUD-011`** | Wave 4A | Browser SSRF redirects, DNS rebinding, localhost ports, cookie scrubbing | **NOT IN SCOPE** | Intentionally deferred to Wave 4A. |
 | **`AUD-012`** | Wave 2/3 | Two-phase checkpoints, dirty-editor sync, Windows `EBUSY` retry | **NOT IN SCOPE** | Intentionally deferred to Waves 2–3. |
-| **`AUD-013`** | Wave 3 | Full `IModelProvider` streaming/reasoning/error contracts | **NOT IN SCOPE** | Intentionally deferred to Wave 3 (note: pre-stream fallback rule locked in `AUD-018`). |
-| **`AUD-014`** | **Wave 1** | Windows PowerShell/CMD normalization, `shell: false`, Win32 Job Objects | **RESOLVED** | Escapes/aliases/LoLBins normalization, mandatory `shell: false`, Job Objects (`KILL_ON_JOB_CLOSE`), non-sandbox boundary. |
-| **`AUD-015`** | Wave 2/3 | Model Settings UI placement, Phase 2 bridge plumbing, `FR-AGT-02` alignment | **NOT IN SCOPE** | Intentionally deferred to Waves 2–3. |
-| **`AUD-016`** | **Wave 1** *(+W3/4)* | `audit_logs` correlation (`run_id`, `approval_id`) & staged RPCs | **PARTIALLY RESOLVED** | **Wave 1 `audit_logs` correlation docs RESOLVED**; Phase 1 `AuditEntrySchema` code update queued (Wave 1 rule forbids source edits); Phase 3–8 RPCs remain staged in Waves 3–4. |
+| **`AUD-013`** | Wave 3 | Full `IModelProvider` streaming/reasoning/error contracts | **NOT IN SCOPE** | Intentionally deferred to Wave 3. |
+| **`AUD-014`** | **Wave 1** | Windows PowerShell/CMD normalization, `shell: false`, Win32 Job Objects | **PARTIALLY RESOLVED** | Rejects regex as sufficient, specifies non-sandbox Job Objects, fails closed on unsupported syntax, **but** fails to explicitly exempt direct `argv[]` from `^`/case shell normalization, merges CMD & PowerShell into one prose classifier without distinct parsing/policy paths, and does not strictly scope aliases per shell. |
+| **`AUD-015`** | Wave 2/3 | Model Settings UI placement, Phase 2 bridge plumbing, `FR-AGT-02` | **NOT IN SCOPE** | Intentionally deferred to Waves 2–3. |
+| **`AUD-016`** | **Wave 1** *(+W3/4)* | `audit_logs` correlation (`run_id`, `approval_id`) & staged RPCs | **PARTIALLY RESOLVED** | DB & API docs match and `AuditEntrySchema` unsynchronized state is flagged in Phase 1 entry gate; status remains `PARTIALLY RESOLVED` until code sync and Waves 3–4 RPC freeze complete. |
 | **`AUD-017`** | Wave 0 | Canonical `AgentRunStatus` (`executing` vs `running`) | **RESOLVED** | Completed in Wave 0. |
-| **`AUD-018`** | **Wave 1** | `model_profiles` `fallback_profile_id`, capabilities, `role_assignments`, deleted profile fallback | **RESOLVED** | `role_assignments` + self-FK `fallback_profile_id` (`<= 3`, acyclic) + pre-stream-only fallback invariant. |
-| **`AUD-019`** | **Wave 1** | Persistent UUIDv4 `workspace.id` surviving folder moves/renames (`ADR-007`) | **RESOLVED** | Daemon-minted UUIDv4 `workspaces.id`, canonical realpath dedup, `workspace.relocate` flow. |
+| **`AUD-018`** | **Wave 1** | `model_profiles` fallbacks, capabilities, `role_assignments`, deleted fallback | **RESOLVED** | `DATABASE_DESIGN.md` (§2, §5.5), `SYSTEM_ARCHITECTURE.md` (§3.5), `API_SPECIFICATION.md` (§3.4, §5), `PRODUCT_REQUIREMENTS.md` (`FR-MDL-02`) consistent (pre-stream-only fallback enforced). |
+| **`AUD-019`** | **Wave 1** | Persistent UUIDv4 `workspace.id` surviving folder moves/renames | **RESOLVED** | Daemon-minted UUIDv4 `workspaces.id`, canonical path dedup, `workspace.relocate` docs aligned (`WorkspaceSummarySchema.id.uuid()` & RPC implementation queued at Phase 1 entry). |
 
 ---
 
-## 4. Documents Affected & Detailed Remediation Summary
+## 4. Criterion-by-Criterion Acceptance Results & Evidence
 
-### `AUD-001` — Bundled Node.js Runtime & Win32 N-API Build
-- **Affected Docs**: `ARCHITECTURE_DECISIONS.md` (`ADR-001`, `ADR-003`), `TECH_STACK.md` (§2.1, §2.7), `SYSTEM_ARCHITECTURE.md` (§3.1, §3.3), `IMPLEMENTATION_ROADMAP.md` (Phase 1, Phase 2, Phase 8).
-- **Decisions Locked**:
-  - Packaged builds bundle a pinned official signed Node.js `v22.x` LTS binary (`>=22.18.0`, matching `package.json` & `PROJECT_CONTEXT.md` `v22.18.0`, exact build pinned by packaging config) via `electron-builder` `extraResources` (`resources/bin/node.exe` on `win32-x64`), with `asarUnpack` for `*.node`, `@vscode/ripgrep`, `web-tree-sitter/*.wasm`, and daemon assets.
-  - **`ELECTRON_RUN_AS_NODE=1` is explicitly prohibited**; dev runs workstation Node `>=22.18.0`, while prod validates bundled `node.exe` (`NODE_MODULE_VERSION 127`) without falling back to ambient `PATH` `node.exe`.
-  - **ABI & Target Arch Precision**: Windows target is **`win32-x64` (`x86_64`)**; `better-sqlite3` and `node-pty` target NAN/V8 `NODE_MODULE_VERSION 127` (rebuilds needed on major Node bumps, patch bumps remain ABI `127`); `@parcel/watcher` and Forge's Win32 native helper (C++ MSVC `BuildTools` / prebuilt N-API binary serving both `CreateNamedPipeW` DACLs and Win32 Job Objects) target N-API v9+.
-  - **Startup Validation**: `DaemonSupervisor` checks bundled `node.exe` presence prior to spawn; `apps/daemon` fails fast on `process.versions.modules !== '127'` or native `.node` load error, surfacing a fatal runtime diagnostic in Desktop UI.
+### 4.1 Criterion B — `AUD-005` (Crash Recovery & Conversation Integrity) → **PARTIALLY RESOLVED**
 
-### `AUD-002` — Protected Script & Build Manifests
-- **Affected Docs**: `SECURITY_ARCHITECTURE.md` (§4.5), `SYSTEM_ARCHITECTURE.md` (§3.6, §3.7, §3.11), `API_SPECIFICATION.md` (§4), `PRODUCT_REQUIREMENTS.md` (`FR-SEC-01`), `IMPLEMENTATION_ROADMAP.md` (Phase 1–3).
-- **Decisions Locked**:
-  - **Protected Paths**: `package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `turbo.json`, `Makefile`, `CMakeLists.txt`, `pyproject.toml`, `Cargo.toml`, `tsconfig*.json`, `*.config.{js,ts,mjs,cjs,mts,cts}`, `.github/workflows/**`, `.git/hooks/**`, `.husky/**`, `.vscode/**`, `.forge/**`, and executable scripts (`*.ps1`, `*.psm1`, `*.psd1`, `*.bat`, `*.cmd`, `*.sh`), plus existing dotfile rules (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `.git/config`).
-  - **Enforcement & Integrity**: Direct human Monaco saves (`actor = 'user'`) are permitted; agent file tools (`write_file`, `edit_file`, `delete_file`) pass through `PathGuard` and unconditionally force single-use `ApprovalGate` (`approved_once` only; overrides `standard` and `trusted` auto-allow). Unauthorized mutations fail closed (`-32002 SECURITY_POLICY_DENIED` + `AuditLogger` denial). Detection relies on `PathGuard`, `expectedSha256`, `CheckpointService` SHA-256 hashes, `indexed_files.sha256`, and `WatcherService` (zero unapproved crypto added); unexpected out-of-band drift during a run downgrades verification command auto-allow to `ask`. `git_commit`, `git worktree` merges, and `checkpoint.revert` targeting protected files require explicit approval review.
+| Sub-Criterion | Result | Evidence & Section Reference |
+| :--- | :---: | :--- |
+| Interrupted tool execution distinct from confirmed cancellation | **FAIL** | `DATABASE_DESIGN.md` §3.2 (`L236`: only `'pending_approval'|'running'|'succeeded'|'failed'|'denied'|'cancelled'`) & §5.2 (`L452`), `SYSTEM_ARCHITECTURE.md` §3.3 (`L132`), and `IMPLEMENTATION_ROADMAP.md` (`L22`) transition stale `'running'` `tool_invocations` to `'cancelled'`, conflating crash interruption with explicit cancellation. |
+| External side-effect uncertainty is persisted | **PARTIAL** | Synthetic `tool_result` text mentions `"state is indeterminate"` (`DATABASE_DESIGN.md` §5.2 `L453`), but `tool_invocations` lacks a persisted column/status recording external side-effect uncertainty outside free-text `error_text` / assistant chat messages. |
+| Synthetic tool results cannot imply success | **PASS** | `DATABASE_DESIGN.md` §5.2 (`L452–453`) mandates `isError: true`, explicitly forbids `'succeeded'`, and states `"state is indeterminate"`. |
+| Automatic retry of non-idempotent tools prohibited unless established | **FAIL** | Not specified in `DATABASE_DESIGN.md` §5.2, `SYSTEM_ARCHITECTURE.md` §3.3–3.4, or `API_SPECIFICATION.md` §4. |
+| Recovery is multi-stage and idempotent | **FAIL** | `DATABASE_DESIGN.md` §5.2 (`L449–454`) describes recovery as a single SQLite transaction without defining ordered multi-stage recovery (process-tree verification → DB state transition → unpaired `tool_use` scan) or explicit idempotency invariants across repeated runs. |
+| SQLite transactions and external process cleanup not atomic together | **PARTIAL / WEAK** | `DATABASE_DESIGN.md` §5.2 (`L450–454`) bundles closing `terminal_sessions`/`command_executions`/`browser_sessions` into the same boot SQLite transaction without explicitly distinguishing DB commit atomicity from external OS PID cleanup non-atomicity. |
+| Recovery can resume after another daemon crash | **FAIL** | Missing recovery-reentrancy guarantee specifying behavior if the daemon crashes mid-recovery (`compaction_snapshots` & `UNIQUE(thread_id, seq)` exist `L211–227`, but mid-recovery resume semantics are absent). |
 
-### `AUD-004` — SQLite FTS5 `chunks_fts` DDL
-- **Affected Docs**: `DATABASE_DESIGN.md` (§3.5, §5.3), `SYSTEM_ARCHITECTURE.md` (§3.7, §3.10), `IMPLEMENTATION_ROADMAP.md` (Phase 1).
-- **Decisions Locked**:
-  - Removed illegal `content_rowid='id'` (without `content='...'` and conflicting with normalized `indexed_files.relative_path`), establishing content-full FTS5: `CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(relative_path, symbol_name, content, tokenize='unicode61 tokenchars ''_''');`.
-  - `IndexRepo` maintains `chunks_fts.rowid = code_chunks.id` inside single-writer transactions (explicit `DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM code_chunks WHERE file_id = ?)` before replacing `code_chunks` or deleting `indexed_files`), supporting `INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')` and full incremental re-index recovery; initialized in `workspace.db` `v1` using bundled `better-sqlite3` FTS5 support.
+### 4.2 Criterion C — `AUD-014` (Windows PowerShell/CMD Normalization & Job Objects) → **PARTIALLY RESOLVED**
 
-### `AUD-005` — Crash Recovery & Conversation Integrity
-- **Affected Docs**: `DATABASE_DESIGN.md` (§3.1, §3.2, §5.2), `SYSTEM_ARCHITECTURE.md` (§3.3, §3.4, §3.10), `PRODUCT_REQUIREMENTS.md` (`FR-MDL-03`), `UI_UX_SPECIFICATION.md` (§5), `IMPLEMENTATION_ROADMAP.md` (Phase 1, Phase 3).
-- **Decisions Locked**:
-  - `agent_runs.active_plan_step_id` references `plan_steps(id) ON DELETE SET NULL`.
-  - `messages` enforces `UNIQUE(thread_id, seq)` and `CHECK (seq >= 0)`, allocated via `COALESCE(MAX(seq), -1) + 1` inside single-writer `BEGIN IMMEDIATE` transactions (`-32003 RESOURCE_CONFLICT` on conflicting `seq`).
-  - Added `compaction_snapshots (id, thread_id, run_id, up_to_seq, summary_message_id, summary_text, token_count_before, token_count_after, created_at, UNIQUE(thread_id, up_to_seq))`, updated atomically alongside `is_compacted = 1` and `role = 'compaction_summary'` messages for O(1) `ContextAssembler` restoration.
-  - Defined deterministic single-transaction boot crash recovery: active runs (`'planning'|'executing'|'verifying'`) → `'paused'` (preserving `previous_status` + `DAEMON_RESTARTED`), `'running'` `tool_invocations` → `'cancelled'`, unpaired assistant `tool_use` blocks → synthetic `role = 'tool'` error `tool_result` (`isError: true`, indeterminate state warning — never marked succeeded), plus cleanup of dead PID-owned `terminal_sessions` / `command_executions` / `browser_sessions`, surfaced via `workspace.open` / `thread.get` / `agent.run.status`.
+| Sub-Criterion | Result | Evidence & Section Reference |
+| :--- | :---: | :--- |
+| Direct `argv` execution never modified by shell normalization | **FAIL** | `SECURITY_ARCHITECTURE.md` §5.2 (`L87`, `L92`) defines Direct Executable Mode (`shell: false`, `{ executable, args[] }`) and later states `"CommandPolicyEngine strips Windows ^ carets, normalizes ASCII case..."` globally without explicitly exempting direct `argv[]` arguments from normalization. |
+| CMD and PowerShell have distinct parsing and policy paths | **FAIL** | `SECURITY_ARCHITECTURE.md` §5.2 (`L90–92`) discusses `cmd.exe` (`^`, `%VAR%`, `/c`) and PowerShell (`-e*`, aliases, `$()`) together in a single combined classifier description rather than distinct per-shell parsing and policy rules. |
+| Aliases are shell-specific | **FAIL** | PowerShell aliases (`iex`, `irm`, `iwr`, `icm`, `saps`) are listed generically (`L92`, `L96`) without isolating PowerShell alias expansion from `cmd.exe` builtins/modifiers (`set`, `call`, `for`, `start`) or POSIX shells. |
+| Unsupported syntax fails closed | **PASS** | `SECURITY_ARCHITECTURE.md` §5.2 (`L92`) and `SYSTEM_ARCHITECTURE.md` §3.11 (`L283`) explicitly mandate failing closed (`ask`/`deny`/`-32002`) on metacharacters, unparseable quoting, or unrecognized syntax. |
+| Regex not represented as complete shell parser | **PASS** | `SECURITY_ARCHITECTURE.md` §5.2 (`L90–91`) explicitly explains why regex/string scanning on raw Windows command strings is insufficient. |
+| Job Objects described as lifecycle controls, not a sandbox | **PASS** | `SECURITY_ARCHITECTURE.md` §5.2 (`L84`), `ARCHITECTURE_DECISIONS.md` `ADR-009` (`L85`), and `SYSTEM_ARCHITECTURE.md` §3.8 (`L228`) explicitly state Win32 Job Objects are process-tree lifecycle controls and **not** an OS security sandbox. |
 
-### `AUD-014` — Windows PowerShell/CMD Normalization & Job Objects
-- **Affected Docs**: `SECURITY_ARCHITECTURE.md` (§5.2), `ARCHITECTURE_DECISIONS.md` (`ADR-009`), `SYSTEM_ARCHITECTURE.md` (§3.8, §3.11), `API_SPECIFICATION.md` (§4), `IMPLEMENTATION_ROADMAP.md` (Phase 1, Phase 2).
-- **Decisions Locked**:
-  - Separated pre-execution policy validation (`CommandPolicyEngine` + `ApprovalGate`) from OS execution semantics; **explicitly documented that Win32 Job Objects are process-group/lifecycle managers, NOT a security sandbox**.
-  - `shell: false` direct `{ executable, args[], cwd }` execution (`CreateProcess`) is mandatory for Git tools, bundled tools (`rg`), and auto-allowed `standard` verification commands; shell-string commands default to explicit approval review and avoid implicit `shell: true`. User interactive `owner = 'user'` terminals remain isolated from agent `run_command` / `owner = 'agent'` inputs.
-  - `CommandPolicyEngine` normalizes Windows `^` carets, case, executable basenames/extensions, PowerShell `-e*` short flags & aliases (`iex`, `irm`, `iwr`, `icm`, `saps`), and LoLBins (`certutil`, `mshta`, `rundll32`, `reg`, `bitsadmin`, `cscript`, `wscript`), failing closed on metacharacters/unparseable payloads where regex alone cannot guarantee safety.
-  - `ProcessTreeReaper` binds agent processes immediately on spawn to Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, no breakaway flags) via the daemon's Win32 N-API helper (with `taskkill /PID <pid> /T /F` fallback; `wmic.exe` prohibited), terminating failed-attach spawns immediately and surfacing any cleanup errors prominently.
+### 4.3 Criterion D — `AUD-002` (Protected Script & Build Manifests) → **PARTIALLY RESOLVED**
 
-### `AUD-016` *(Wave 1)* — Audit Log Correlation
-- **Affected Docs**: `DATABASE_DESIGN.md` (§3.4, §5.4), `SECURITY_ARCHITECTURE.md` (§8), `SYSTEM_ARCHITECTURE.md` (§3.6, §3.10, §3.11), `API_SPECIFICATION.md` (§3.2, §3.4), `PRODUCT_REQUIREMENTS.md` (`FR-SEC-03`), `UI_UX_SPECIFICATION.md` (§3.3), `IMPLEMENTATION_ROADMAP.md` (Phase 1).
-- **Decisions Locked**:
-  - Added nullable `run_id` (`REFERENCES agent_runs(id) ON DELETE SET NULL`) and `approval_id` (`REFERENCES approval_requests(id) ON DELETE SET NULL`) plus `idx_audit_run` and `idx_audit_approval` (and composite ordering `idx_audit_time(created_at DESC, id DESC)`) to `audit_logs`.
-  - Documented exact nullable semantics (`run_id` `NULL` only on direct user/system actions; `approval_id` `NULL` on auto-allowed actions, user direct actions, or pre-approval policy denials; missing correlation never suppresses audit writes), exclusive daemon `AuditLogger` ownership, deterministic ordering, and append-only retention rules.
-  - Flagged Phase 0 `packages/protocol/src/rpc-phase0-1.ts` `AuditEntrySchema` (`runId`/`approvalId`) sync for Phase 1 Day 1 (not modified during Wave 1).
+| Sub-Criterion | Result | Evidence & Section Reference |
+| :--- | :---: | :--- |
+| Direct file tools and indirect command execution covered | **PARTIAL** | Direct tools (`write_file`, `edit_file`, `delete_file`) force `ApprovalGate` (`SECURITY_ARCHITECTURE.md` §4.5 `L67`), whereas indirect command execution is only referenced post-hoc (`"via an indirect command"`, `L68`) without pre-execution protections for commands mutating protected files. |
+| Package manager lifecycle scripts addressed | **FAIL** | `SECURITY_ARCHITECTURE.md` §4.5 (`L61–69`) and §5.2 omit package manager lifecycle hooks (`preinstall`, `postinstall`, `prepare`, `--ignore-scripts`, `pnpm/npm install` script execution risks). |
+| Child-process writes addressed | **FAIL** | Arbitrary writes performed on disk by spawned verification subprocesses or background commands (outside `PathGuard`) are not explicitly bounded or hashed pre/post command execution. |
+| Watchers described as detection, not prevention | **PARTIAL** | `SECURITY_ARCHITECTURE.md` §4.5 (`L68`) uses `WatcherService` for post-edit drift detection, but lacks an explicit statement that `300 ms`-debounced FS watchers are asynchronous detection only and cannot prevent in-flight writes/execution. |
+| Hash verification and reconciliation defined | **FAIL** | `L68` mentions `expectedSha256`, `CheckpointService`, and `indexed_files.sha256` without defining a persistent/session manifest baseline hash map or a concrete reconciliation state machine (approve baseline vs revert). |
+| Agent verification halted after unauthorized drift without reconciliation | **PARTIAL** | `L68` only degrades `standard`-mode auto-allow until `"the user inspects the diff"`; it does not cover `trusted` mode or enforce a hard halt/reconciliation gate before verification commands resume. |
 
-### `AUD-018` — Model Profiles, Roles & Fallbacks
-- **Affected Docs**: `DATABASE_DESIGN.md` (§2, §5.5), `SYSTEM_ARCHITECTURE.md` (§3.5), `API_SPECIFICATION.md` (§3.4, §5), `PRODUCT_REQUIREMENTS.md` (`FR-MDL-02`), `IMPLEMENTATION_ROADMAP.md` (Phase 1, Phase 3).
-- **Decisions Locked**:
-  - Added `supports_embeddings` and self-referential `fallback_profile_id REFERENCES model_profiles(id) ON DELETE SET NULL` (`CHECK != id`) to `model_profiles`, plus `role_assignments (role PRIMARY KEY CHECK ('planner','coder','fast','embedding'), profile_id REFERENCES model_profiles(id) ON DELETE CASCADE, updated_at)` in `global.db`.
-  - Defined role-to-task mapping (`planner`, `coder`, `fast`, `embedding`), `ModelGateway` resolution ownership, Zod/input validation bounds (`context_window > 0`, `0 < max_output_tokens <= context_window`, acyclic fallback chain `<= 3` depth, `base_url` required on `openai_compatible`, secrets via `ISecretResolver`), deleted-profile graceful fallback, and **strict pre-stream-only fallback** (once partial deltas or `tool_use` chunks stream, fallback NEVER splices mid-response onto another model).
+### 4.4 Criterion E — `AUD-004` (SQLite FTS5 `chunks_fts` DDL) → **PARTIALLY RESOLVED**
 
-### `AUD-019` — Workspace UUID Identity
-- **Affected Docs**: `DATABASE_DESIGN.md` (§1, §2, §5.1), `ARCHITECTURE_DECISIONS.md` (`ADR-007`), `SYSTEM_ARCHITECTURE.md` (§3.1, §3.7, §3.10), `API_SPECIFICATION.md` (§3.2, §3.4), `UI_UX_SPECIFICATION.md` (§5), `IMPLEMENTATION_ROADMAP.md` (Phase 1, Phase 2).
-- **Decisions Locked**:
-  - Replaced `SHA-256(canonical_root_path)[0..16]` derivation with canonical lowercase **UUIDv4** minted solely by `forge-daemon` `WorkspaceRepo` on first registration, stored under `%APPDATA%/ForgeIDE/workspaces/<workspace.id>/`.
-  - Path deduplication uses `PathGuard` realpath + Windows case-insensitive matching; folder relocation updates `workspaces.root_path` via `workspace.relocate` preserving `<workspace.id>` and all `workspace.db` runs/artifacts/checkpoints (`-32003 RESOURCE_CONFLICT` on collision). Keyed identically across DB, IPC/notifications, and `useDaemonStore`.
+- **Concrete & Compatible**: `DATABASE_DESIGN.md` §3.5 (`L404–414`) defines valid content-full FTS5 DDL (`relative_path`, `symbol_name`, `content`, `tokenize='unicode61 tokenchars ''_'''`), §5.3 (`L458–462`) defines explicit `DELETE` (`rowid IN (SELECT id FROM code_chunks WHERE file_id = ?)`), `INSERT(rowid, relative_path, symbol_name, content)`, and `'rebuild'` SQL inside `IndexRepo` transactions (before `ON DELETE CASCADE` deletes `code_chunks`).
+- **Missing Specification Items**: No explicit SQL example for incremental in-place `UPDATE` on file rename/metadata updates (`L461` only prose-mentions delete before rename cleanup), and no explicit documentation of transaction **rollback** behavior (`db.transaction` FTS rollback on indexing errors or `checkpoint.revert` FTS resync behavior).
+- **Validation Scope Distinction**: In-memory SQLite (`3.50.4`) checks verified only **SQL DDL parsing, single-row `INSERT`/`MATCH`, `'rebuild'`, and `PRAGMA integrity_check`**; **runtime `IndexRepo` TypeScript/`better-sqlite3` multi-file synchronization, failure rollback, and cascade tests have NOT been implemented or executed** (deferred to Phase 1/5).
 
----
+### 4.5 Criterion F — `AUD-001` (Bundled Node.js Runtime & Win32 N-API Build) → **PARTIALLY RESOLVED**
 
-## 5. Database, API & Security Cross-Document Changes
+- **Verified Architectural Coverage**: `ARCHITECTURE_DECISIONS.md` `ADR-001` (`L7–15`), `TECH_STACK.md` §2.1 (`L25–31`), `SYSTEM_ARCHITECTURE.md` §3.1 (`L91`) & §3.3 (`L132`), and `IMPLEMENTATION_ROADMAP.md` (`L17`, `L29`, `L84–85`) clearly distinguish `NODE_MODULE_VERSION 127` (NAN/V8 for `better-sqlite3`/`node-pty`) from N-API (`@parcel/watcher`/Win32 helper), target `win32-x64`, prohibit `ELECTRON_RUN_AS_NODE=1`, and specify `extraResources` + `asarUnpack` + startup ABI validation.
+- **Defect Found**: `ADR-001` (`L10`: `"bundles a pinned signed official Node.js v22.x runtime"`), `TECH_STACK.md` §2.7 (`L91`: `"bundled node.exe (v22.x win32-x64)"`), and the prior Wave 1 report (`"pinned official signed Node.js v22.x LTS binary (>=22.18.0)"`) describe version ranges (`v22.x`, `>=22.18.0`) as `"pinned"` instead of cleanly separating:
+  1. **Minimum Supported Host/Dev Range** (`>=22.18.0 <23.0.0`, `NODE_MODULE_VERSION 127`), from
+  2. **Exact Production Binary Patch Pin** (an explicit `22.x.y` version + checksum, which remains unpinned in docs and deferred to packaging config).
 
-- **Database (`global.db` & `workspace.db` in [DATABASE_DESIGN.md](../specs/DATABASE_DESIGN.md))**:
-  - `global.db`: `workspaces.id` switched from `SHA-256(root_path)` to daemon-minted UUIDv4 (`AUD-019`); `model_profiles` gained `supports_embeddings`, `fallback_profile_id` (`ON DELETE SET NULL`), self-check constraints; added `role_assignments` (`planner`, `coder`, `fast`, `embedding`) (`AUD-018`).
-  - `workspace.db`: Added `active_plan_step_id` FK (`ON DELETE SET NULL`) on `agent_runs`, `UNIQUE(thread_id, seq)` + `CHECK (seq >= 0)` on `messages`, new `compaction_snapshots` table (`AUD-005`), nullable `run_id` / `approval_id` + indexes on `audit_logs` (`AUD-016`), and replaced broken `chunks_fts` `content_rowid='id'` with content-full FTS5 (`AUD-004`).
-- **API & Protocol Contracts ([API_SPECIFICATION.md](../specs/API_SPECIFICATION.md))**:
-  - Updated `workspace.open` (UUIDv4 generation & deduplication), added `workspace.relocate` (`-32003 RESOURCE_CONFLICT` on path collision), aligned `audit.list` (`approvalId?`, `(createdAt DESC, id DESC)` ordering, nullable `runId`/`approvalId`), specified `run_command` structured `{ executable, args[], cwd }` (`shell: false`) vs shell expressions, documented Protected Manifest ApprovalGate overrides on mutation tools, and locked pre-stream-only model fallback behavior.
-- **Security & Runtime Architecture ([SECURITY_ARCHITECTURE.md](../architecture/SECURITY_ARCHITECTURE.md), [SYSTEM_ARCHITECTURE.md](../architecture/SYSTEM_ARCHITECTURE.md), [ARCHITECTURE_DECISIONS.md](../governance/ARCHITECTURE_DECISIONS.md), [TECH_STACK.md](../architecture/TECH_STACK.md))**:
-  - Updated `ADR-001` (bundled `node.exe`, ABI `127` NAN vs N-API precision, `win32-x64`), `ADR-003`/`ADR-009` (shared Win32 N-API helper, mandatory `shell: false` direct `argv[]`, Job Objects `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, explicit non-sandbox disclaimer), `ADR-007` (UUIDv4 `workspaces.id`), §4.5 Protected Manifest Policy, and §8 `AuditLogger` exclusivity.
-- **Historical Gate Snapshot Alignment**: Updated [PHASE_0_ARCHITECTURE_READINESS.md](./PHASE_0_ARCHITECTURE_READINESS.md) to label it explicitly as a pre-implementation snapshot prior to Phase 0 execution so it aligns cleanly with [PHASE_0_IMPLEMENTATION_REPORT.md](./PHASE_0_IMPLEMENTATION_REPORT.md), and registered this report in [docs/README.md](../README.md).
+### 4.6 Criterion G — `AUD-016` (Audit Log Correlation) → **PARTIALLY RESOLVED**
+
+- **Database ↔ API Alignment (`PASS`)**: `DATABASE_DESIGN.md` §3.4 (`L352–365`) and §5.4 (`L464–468`) match `API_SPECIFICATION.md` §3.2 (`L179`) & §3.4 (`L198`) and `SECURITY_ARCHITECTURE.md` §8 (`L131–140`) cleanly (`run_id`, `approval_id` nullable FKs, `ORDER BY created_at DESC, id DESC`, sole writer `AuditLogger`, retention).
+- **Unsynchronized Phase 0 Code Identified (`PASS`)**: `packages/protocol/src/rpc-phase0-1.ts` (`AuditEntrySchema` with `.strict()` lacking `runId`/`approvalId`) is explicitly flagged in `API_SPECIFICATION.md` (`L179`) as unsynchronized due to Wave 1's strict code-freeze rule.
+- **Phase 1 First Gate Ordered (`PASS`)**: `IMPLEMENTATION_ROADMAP.md` Phase 1 (`L18`) lists `packages/protocol (Phase 1 pre-migration sync for AuditEntry runId/approvalId & UUIDv4 WorkspaceSummary)` prior to `packages/core-persistence`, `packages/core-security`, and `apps/daemon`.
+- **Status (`PASS`)**: Remains **`PARTIALLY RESOLVED`** until `packages/protocol` code synchronization is executed at Phase 1 entry (plus Waves 3–4 RPC schema freezes).
 
 ---
 
-## 6. Decisions Remaining Unresolved / Queued
+## 5. Remaining Deferred & Corrective Gates
 
-1. **Code-Only `packages/protocol` Sync Queued for Phase 1 Entry *(Due to Wave 1 Docs-Only Rule)***:
-   - `packages/protocol/src/rpc-phase0-1.ts` uses `.strict()` schemas frozen in Phase 0 prior to Wave 1 (`AuditEntrySchema` needs nullable `runId` & `approvalId`; `WorkspaceSummarySchema.id` tightens to UUIDv4 `.uuid()`, plus `workspace.relocate` RPC registration). Exact wire contracts are defined in [API_SPECIFICATION.md](../specs/API_SPECIFICATION.md) §3.2/§3.4; implementation awaits Phase 1 authorization.
-2. **Packaging Patch Version & Later-Wave Features *(Intentionally Deferred)***:
-   - Exact Node.js `v22.x` patch release bundled in installers is bounded (`>=22.18.0`, `NODE_MODULE_VERSION 127`) and finalized in Phase 2/8 `electron-builder` packaging config.
-   - Waves 2–4 items (`AUD-009`–`013`, `AUD-015`, `AUD-016` Phase 3–8 RPCs, `AUD-020`–`026`) remain staged for their respective waves.
-- **`BLOCKED` Decisions Count**: **`0`** — zero Wave 1 findings lack an established architectural resolution.
-
----
-
-## 7. Deviations & Refinements from Original Architecture
-
-1. **`ADR-001` Packaging & ABI Precision (`AUD-001`)**: Replaced original "N-API prebuilds" wording with exact split (`better-sqlite3`/`node-pty` on V8/NAN `NODE_MODULE_VERSION 127`; `@parcel/watcher` + Win32 native helper on N-API v9+) and mandated bundled `extraResources` `node.exe` (`win32-x64`) while forbidding `ELECTRON_RUN_AS_NODE=1`.
-2. **`ADR-007` Workspace Identity (`AUD-019`)**: Replaced `SHA-256(canonical_root_path)[0..16]` derivation with daemon-minted UUIDv4 (`workspace.relocate` added for folder-move preservation).
-3. **`ADR-009` Windows Process Cleanup (`AUD-014`)**: Upgraded Windows cleanup from `taskkill /T /F` alone to primary Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with `taskkill` fallback (`wmic.exe` prohibited), plus Windows `^`/alias/LoLBin normalization.
-4. **FTS5 Index Mode (`AUD-004`)**: Switched from broken `content_rowid='id'` external-content FTS5 declaration to content-full FTS5 synchronized transactionally in `IndexRepo`.
-5. **Protected Manifests (`AUD-002`)**: Restricted `standard`/`trusted` auto-writes so protected build/script manifests always force single-use explicit approval.
+1. **Wave 1 Corrective Documentation Pass Required Before Phase 1 Authorization**:
+   - **`AUD-001`**: Pin an explicit `22.y.z` production `node.exe` patch version separately from the `>=22.18.0 <23.0.0` minimum supported range.
+   - **`AUD-002`**: Specify package manager lifecycle hooks (`preinstall`/`postinstall`/`prepare`, `--ignore-scripts`), pre/post-command child-process manifest hashing + reconciliation workflow, explicit non-preventive watcher notice, and uniform halt/reconciliation gating in both `standard` and `trusted` modes.
+   - **`AUD-004`**: Add concrete `UPDATE` SQL / path-rename handling and transaction/checkpoint-revert rollback behavior to `DATABASE_DESIGN.md` §5.3.
+   - **`AUD-005`**: Distinguish `'interrupted'` tool status from `'cancelled'`, persist external side-effect uncertainty column/field, prohibit automatic retry of non-idempotent tools unless idempotency is established, separate OS process cleanup from DB commit atomicity explicitly, and define idempotent multi-stage recovery safe across repeated crashes.
+   - **`AUD-014`**: Exempt `shell: false` direct `argv[]` from shell normalization explicitly, define separate parsing/policy paths for `cmd.exe` vs `powershell.exe`/`pwsh.exe`, and scope aliases strictly per shell.
+2. **Phase 1 Entry Code Synchronization Gate (`AUD-016`, `AUD-019`)**:
+   - First step of Phase 1 (before SQLite repositories): update `packages/protocol/src/rpc-phase0-1.ts` (`AuditEntrySchema` `runId`/`approvalId`, `WorkspaceSummarySchema.id.uuid()`, `workspace.relocate`).
+3. **Waves 2–4 Deferred Remediation (`AUD-009`–`AUD-013`, `AUD-015`, `AUD-016` Phase 3–8 RPCs, `AUD-020`–`AUD-026`)**:
+   - Remain gated ahead of Phases 2–8 per `PHASE_0_ARCHITECTURE_READINESS.md` §3.
 
 ---
 
-## 8. Validation Results *(Documentation & Offline DDL Syntax Only — No Runtime Tests Added)*
+## 6. Observed Validation Results *(Executed After Final Report Edit)*
 
-> **Validation Boundary Note**: Wave 1 modified documentation only. Neither daemon transport, Electron, ConPTY, Win32 Job Objects, nor Phase 1 SQLite repositories have runtime code yet; statements below verify **documentation consistency, Markdown link/placement rules, offline DDL syntax, and unchanged Phase 0 quality gates**.
+> **Scope Reminder**: Wave 1 is documentation-only; runtime daemon, SQLite repositories, ConPTY, Win32 Job Objects, Electron, and UI integration suites are **not** implemented or tested.
 
-1. **In-Memory SQLite DDL & Constraint Validation (`python` `sqlite3` `3.50.4`)**:
-   - Executed all `7` extracted ```sql blocks from [DATABASE_DESIGN.md](../specs/DATABASE_DESIGN.md) into fresh `:memory:` `global.db` and `workspace.db` instances with `PRAGMA foreign_keys = ON`:
-   - Verified `model_profiles` self-FK `ON DELETE SET NULL`, `role_assignments` `ON DELETE CASCADE`, `chunks_fts` `INSERT`/`MATCH` (`unicode61 tokenchars '_'`) + `'rebuild'`, `UNIQUE(thread_id, seq)` integrity rejection, `compaction_snapshots` foreign keys, nullable `audit_logs` `run_id`/`approval_id`, and `PRAGMA integrity_check = ok`.
-2. **Cross-Document Consistency Scan (`Select-String`)**:
-   - `0` residual `SHA-256(canonical_root_path)` references in active docs; all `ELECTRON_RUN_AS_NODE`, `wmic.exe`, and `content_rowid='id'` mentions verified strictly as explicit prohibitions/rationale notes.
-3. **Repository Quality Gates (Run After Final Edits)**:
-   - `pnpm typecheck`, `pnpm lint` (including `check-docs-rules.mjs` verifying `18` docs under `docs/`, `0` misplaced `.md` files, and `0` broken relative links), `pnpm test` (`4` files, `13` Phase 0 protocol/smoke tests), and `pnpm build` verified cleanly with zero source modifications.
+- **Offline SQLite DDL Check (`python` `sqlite3` `3.50.4` in `:memory:` with `PRAGMA foreign_keys = ON`)**: Verifies SQL syntax, `UNIQUE(thread_id, seq)` constraint, `compaction_snapshots` FKs, nullable `audit_logs` columns, `model_profiles` / `role_assignments` cascades, and content-full `chunks_fts` creation/`INSERT`/`MATCH`/`'rebuild'` + `PRAGMA integrity_check` *(not a runtime TypeScript `IndexRepo` test)*.
+- **Repository Gates (`pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build`)**: Executed cleanly after final documentation edits (preserving Phase 0 schema/serialization/constant tests only; `0` runtime Wave 1/Phase 1 tests exist).
 
 ---
 
-## 9. Remaining Risks
+## 7. Final Acceptance Verdict & Phase 1 Gate
 
-1. **Phase 0→1 Protocol Sync Drift Risk**: Starting Phase 1 `AuditRepo` / `WorkspaceRepo` without first applying the flagged `AuditEntrySchema` (`runId`/`approvalId`) and `WorkspaceSummarySchema` (`.uuid()`, `workspace.relocate`) updates in `packages/protocol` would cause runtime `.strict()` validation errors. Mitigated by listing both explicitly in `IMPLEMENTATION_ROADMAP.md` Phase 1 `Modules`.
-2. **VS 2019 BuildTools C++ Compatibility**: Local machine has VS 2019 `BuildTools` (`v142`); native addon updates in Phase 1/2 (`better-sqlite3`, `node-pty`, `@parcel/watcher`, Win32 helper) should prefer signed/prebuilt `win32-x64` Node `127` / N-API artifacts where available and test MSVC compilation explicitly in Phase 1 CI.
-3. **Waves 2–4 Remaining Gate Debt**: `AUD-009`–`AUD-013`, `AUD-015`, `AUD-020`–`AUD-026`, and Phase 3–8 RPCs of `AUD-016` remain mandatory prior to their target phases (`PHASE_0_ARCHITECTURE_READINESS.md` §3).
+### **Final Wave 1 Verdict: `PARTIAL`**
 
----
+Six of eight Wave 1 findings (`AUD-001`, `AUD-002`, `AUD-004`, `AUD-005`, `AUD-014`, `AUD-016`) are **`PARTIALLY RESOLVED`** due to concrete missing acceptance specifications (`AUD-001`, `AUD-002`, `AUD-004`, `AUD-005`, `AUD-014`) and pending Phase 1 code synchronization (`AUD-016`), while `AUD-018` and `AUD-019` are **`RESOLVED`**.
 
-## 10. Verdict & Phase 1 Readiness Recommendation
+### **Phase 1 Authorization: `NOT AUTHORIZED` (Waiting for Explicit User Approval)**
 
-### **Wave 1 Verdict: PASS**
-
-All eight Wave 1 architecture audit findings (`AUD-001`, `AUD-002`, `AUD-004`, `AUD-005`, `AUD-014`, `AUD-016` [`audit_logs` correlation], `AUD-018`, `AUD-019`) have concrete, cross-document-synchronized specifications grounded in verified architectural decisions.
-
-### **Phase 1 Authorization Status: NOT AUTHORIZED AUTOMATICALLY (Awaiting User Approval)**
-
-Per Wave 1 stop rules, **Wave 1 is complete and stopped prior to Phase 1**. Phase 1 implementation (`packages/protocol` additive Phase 1 schema sync, `packages/core-persistence`, `packages/core-security`, `apps/daemon`) should begin only after user review and explicit authorization of this report.
+Do **not** begin Phase 1 implementation until the missing Wave 1 specification criteria listed in Section 5 are resolved or explicitly waived by the user. Stopping here awaiting instruction.
