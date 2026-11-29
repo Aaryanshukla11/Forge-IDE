@@ -4,15 +4,15 @@ All architectural choices below are binding across **Forge IDE** unless supersed
 
 ---
 
-## ADR-001: Out-of-Process Local Core Daemon (`forge-daemon`) vs Embedded Electron Main Logic
-- **Status**: Accepted
-- **Context**: Running AI agent loops, SQLite indexing, AST chunking, file watchers, and PTY sessions directly inside the Electron Main process risks blocking UI IPC events, ties native C++ addon ABIs to Electron's Node version, and prevents running headless backend tests without Electron.
-- **Decision**: Isolate all core IDE backend logic inside a dedicated Node.js `v22` child process (`apps/daemon`), leaving Electron Main strictly responsible for OS windows, `safeStorage` secret vault (`%APPDATA%/ForgeIDE/state/vault.json`, never inside daemon SQLite), `WebContentsView` browser panes, and IPC bridging.
+## ADR-001: Out-of-Process Bundled Node.js `v22` Core Daemon (`forge-daemon`) vs Embedded Electron Main Logic
+- **Status**: Accepted *(Clarified in Wave 1 per `AUD-001`)*
+- **Context**: Running AI agent loops, SQLite indexing, AST chunking, file watchers, and PTY sessions directly inside the Electron Main process risks blocking UI IPC events, ties native C++ addon ABIs to Electron's Node version, and prevents running headless backend tests without Electron. Packaged desktop builds must also run cleanly on clean user machines without assuming a preinstalled system `node` CLI.
+- **Decision**: Isolate all core IDE backend logic inside a dedicated Node.js `v22.18+` (`v22.x` LTS, V8 `NODE_MODULE_VERSION 127`) child process (`apps/daemon`), leaving Electron Main strictly responsible for OS windows, `safeStorage` secret vault (`%APPDATA%/ForgeIDE/state/vault.json`, never inside daemon SQLite), `WebContentsView` browser panes, and IPC bridging. In production packaged builds (`electron-builder`), `apps/desktop` bundles a pinned signed official Node.js `v22.x` runtime via `extraResources` (`resources/bin/node.exe` on Windows `x64`; `resources/bin/node` on macOS/Linux) with `asarUnpack` rules for native `.node` addons, `@vscode/ripgrep`, `web-tree-sitter` `.wasm` assets, and daemon artifacts—never spawning `process.execPath` with `ELECTRON_RUN_AS_NODE=1`.
 - **Consequences**:
   - (+) Renderer reloads or UI crashes do not kill running agent tasks or dev servers.
-  - (+) Native addons (`better-sqlite3`, `node-pty`, `@parcel/watcher`) build against standard Node `v22` ABI.
-  - (+) Full daemon & agent runtime testable headlessly in CI via Vitest.
-  - (-) Requires structured Named Pipe / UDS JSON-RPC protocol (`packages/protocol`) and daemon heartbeat supervision.
+  - (+) NAN/V8 native addons (`better-sqlite3`, `node-pty` targeting `NODE_MODULE_VERSION 127`) and Node-API addons (`@parcel/watcher` and the Win32 N-API helper targeting N-API v9+) build once against standard Node `v22.x` ABI without `@electron/rebuild`.
+  - (+) Full daemon & agent runtime testable headlessly in CI via Vitest under the exact same Node `v22.x` ABI.
+  - (-) Packaged desktop installer includes the pinned Node.js `v22.x` runtime binary and must validate its path/version at daemon startup.
 
 ## ADR-002: Electron Desktop Shell vs Tauri v2
 - **Status**: Accepted
@@ -29,7 +29,7 @@ All architectural choices below are binding across **Forge IDE** unless supersed
 - **Decision**: Communicate exclusively via NDJSON (`\n`, `16 MiB` max frame, `c2d:`/`d2h:` request IDs) over an unpredictable pipe/socket (`\\.\pipe\forge-ide-<mainPid>-<128bitHex>` on Windows; `0700`-dir `0600` UDS on POSIX). Electron Main passes `{ pipePath, authToken }` strictly via anonymous `stdin` FD (closed immediately; never CLI args or `env`). On Windows, `forge-daemon` MUST bind via native Win32 `CreateNamedPipeW` with `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and an explicit current-User-SID DACL, and mutually authenticate via `auth.hello` (`crypto.timingSafeEqual` + HMAC `serverProof`).
 - **Consequences**:
   - (+) Eliminates localhost SSRF/port scanning, prevents Windows pipe squatting and SMB remote access, and proves daemon identity cryptographically.
-  - (-) Requires a minimal Win32 Named Pipe native helper (or N-API binding) for `FILE_FLAG_FIRST_PIPE_INSTANCE` + User-SID DACL; future remote/SSH dev mode requires an explicit transport adapter implementing `IRpcTransport`.
+  - (-) Requires a minimal Win32 N-API addon (`x64` C++ MSVC / prebuilt N-API binary in the daemon's Win32 native helper) providing both `CreateNamedPipeW` (`FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, current-User-SID DACL) and Win32 Job Object lifecycle handles (`ADR-009`); future remote/SSH dev mode requires an explicit transport adapter implementing `IRpcTransport`.
 
 ## ADR-004: Dual-Driver Browser Automation (`ElectronWebContentsDriver` + `PlaywrightDriver`)
 - **Status**: Accepted
@@ -60,13 +60,13 @@ All architectural choices below are binding across **Forge IDE** unless supersed
   - (+) True conflict-free parallel implementation & testing in Git repositories.
   - (-) `git worktree` runs need dependency awareness (e.g., symlinked or cached `node_modules` where safe, or clean build verification).
 
-## ADR-007: Out-of-Repo Storage Default (`%APPDATA%/ForgeIDE`) vs Writing `.db` Inside Project Repos
-- **Status**: Accepted
-- **Context**: Storing SQLite databases, embeddings, or large screenshot artifacts inside the user's project directory risks accidental `git add .` commits and bloats project watchers.
-- **Decision**: Store all SQLite databases, vector chunks, checkpoints, logs, and artifacts under OS app-data (`%APPDATA%/ForgeIDE/workspaces/<workspaceId>/` on Windows), storing only explicit opt-in human-authored project rules/configs (`.forge/rules.md`, `.forge/config.json`) inside the repo when requested.
+## ADR-007: Out-of-Repo Storage Default (`%APPDATA%/ForgeIDE`) & Persistent UUID Workspace Identity
+- **Status**: Accepted *(Updated in Wave 1 per `AUD-019`)*
+- **Context**: Storing SQLite databases, embeddings, or large screenshot artifacts inside the user's project directory risks accidental `git add .` commits and bloats project watchers. Additionally, deriving workspace IDs by hashing `root_path` causes moved/renamed project folders to silently orphan historical agent runs, artifacts, and checkpoints.
+- **Decision**: Store all SQLite databases, vector chunks, checkpoints, logs, and artifacts under OS app-data (`%APPDATA%/ForgeIDE/workspaces/<workspaceId>/` on Windows), storing only explicit opt-in human-authored project rules/configs (`.forge/rules.md`, `.forge/config.json`) inside the repo when requested. Each registered workspace receives a persistent **UUIDv4 `workspace.id`** minted once by `forge-daemon` (`WorkspaceRepo` in `apps/daemon`) and persisted in `global.db` `workspaces`, decoupling storage from filesystem path changes.
 - **Consequences**:
-  - (+) Zero workspace pollution and safe across read-only or shared Git repos.
-  - (-) Moving/renaming a workspace folder updates its canonical path mapping via a workspace identity manifest.
+  - (+) Zero workspace pollution across shared/read-only Git repos, and moving/renaming a workspace folder preserves its entire `workspace.db` history, checkpoints, and artifacts cleanly via `workspace.relocate`.
+  - (-) Moving/renaming a workspace folder outside the IDE requires updating `workspaces.root_path` for the preserved UUID via `workspace.relocate` when reopened.
 
 ## ADR-008: Native Provider SDKs Behind `IModelProvider` vs Heavy Third-Party Agent Frameworks
 - **Status**: Accepted
@@ -76,15 +76,16 @@ All architectural choices below are binding across **Forge IDE** unless supersed
   - (+) Total deterministic control over pause/resume persistence, token accounting, loop detection, and approval interrupts.
   - (-) Team owns adapter updates when providers ship new API fields (isolated to single-file adapters).
 
-## ADR-009: Two-Channel Terminal Architecture (`PtySession` + `CommandExec`)
-- **Status**: Accepted
-- **Context**: Interactive shells (REPLs, dev servers, color TUIs) need full ConPTY streams (`node-pty`), whereas short deterministic verification commands (`pnpm test`, `git status`) need reliable exit codes, separated stdout/stderr, and clean timeouts without shell prompt parsing races.
+## ADR-009: Two-Channel Terminal Architecture (`PtySession` + `CommandExec`) & Win32 Job Object Lifecycle
+- **Status**: Accepted *(Updated in Wave 1 per `AUD-014`)*
+- **Context**: Interactive shells (REPLs, dev servers, color TUIs) need full ConPTY streams (`node-pty`), whereas short deterministic verification commands (`pnpm test`, `git status`) need reliable exit codes, separated stdout/stderr, `shell: false` argument safety, and clean timeouts without shell prompt parsing or orphaned grandchild processes.
 - **Decision**: `packages/core-terminal` provides both:
-  1. `PtySession` (`node-pty` ConPTY) for user interactive terminals and long-running background dev servers.
-  2. `CommandExec` (`child_process.spawn` with `shell: false` / explicit shell invocation + process tree termination via `taskkill /T /F` on Windows) for deterministic single-shot agent tool execution, optionally streaming live output into an audited terminal view card.
+  1. `PtySession` (`node-pty` ConPTY) for user interactive terminals and long-running background/agent terminals.
+  2. `CommandExec` (`child_process.spawn` with mandatory `shell: false` direct `executable + argv[]` for allowlisted verification commands and internal Git/tool spawns, falling back to explicit shell invocation only under approval) for deterministic single-shot agent tool execution.
+  On Windows (`win32-x64`), `ProcessTreeReaper` attaches daemon-spawned `CommandExec` and agent `PtySession` processes to dedicated **Win32 Job Objects** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, without breakaway flags) via the Win32 N-API helper (with `taskkill /PID <pid> /T /F` fallback; never `wmic.exe`). Job Objects guarantee process-tree tracking/termination—they are explicitly **not** an OS security sandbox.
 - **Consequences**:
-  - (+) Eliminates fragile prompt-scraping bugs for test exit codes while preserving rich interactive terminals.
-  - (-) Two execution paths share one `CommandPolicyEngine` and `AuditLogger` to avoid policy drift.
+  - (+) Eliminates fragile prompt-scraping bugs, prevents command-string shell injection on direct `argv[]` runs, and prevents leaked grandchild dev servers after timeout/cancellation/daemon crash.
+  - (-) Two execution paths share one `CommandPolicyEngine`, Windows normalization pre-check, and `AuditLogger` to avoid policy drift; OS privilege/ACL sandboxing remains governed by user OS permissions + pre-execution `ApprovalGate`.
 
 ## ADR-010: Bundled `@vscode/ripgrep` & `web-tree-sitter` WASM vs Host CLI Dependencies
 - **Status**: Accepted

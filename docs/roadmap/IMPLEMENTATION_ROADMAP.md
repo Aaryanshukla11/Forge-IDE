@@ -14,29 +14,29 @@ Each phase is strictly scoped, delivers end-to-end working vertical behavior (UI
 - **Exit Criteria**: Clean build, zero circular dependencies, green protocol validation tests.
 
 ## Phase 1: Persistence, Security Core & Headless Core Daemon
-- **Goal**: Stand up `forge-daemon`, SQLite persistence (`global.db` + `workspace.db`), and security guardrails—completely testable headlessly before building full IDE UI.
-- **Modules**: `packages/core-persistence`, `packages/core-security`, `apps/daemon`.
+- **Goal**: Stand up `forge-daemon` (Node.js `v22.18+`, `NODE_MODULE_VERSION 127` / bundled `node.exe` target), SQLite persistence (`global.db` + `workspace.db`), and security guardrails—completely testable headlessly before building full IDE UI.
+- **Modules**: `packages/protocol` (Phase 1 pre-migration sync for `AuditEntry` `runId`/`approvalId` & UUIDv4 `WorkspaceSummary`), `packages/core-persistence`, `packages/core-security`, `apps/daemon`.
 - **Deliverables**:
-  - `better-sqlite3` WAL connection manager + transactional migration runner (`v1` schema).
-  - `PathGuard` (Windows junction/symlink/UNC/case-insensitive containment), `SecretRedactor`, `CommandPolicyEngine`, `AuditLogger`.
-  - Named Pipe / UDS JSON-RPC 2.0 server with Win32 `FILE_FLAG_FIRST_PIPE_INSTANCE` + `PIPE_REJECT_REMOTE_CLIENTS` + User-SID DACL (POSIX `0600`), `stdin`-only startup `{ pipePath, authToken }` handshake, `auth.hello` HMAC `serverProof`, `ISecretResolver` abstraction, and startup crash recovery (`'planning' | 'executing' | 'verifying'` → `'paused'`).
-- **Exit Criteria**: Integration suite boots real `forge-daemon`, rejects unauthenticated connections, blocks path traversal/command injection vectors, passes DB migration & `PRAGMA integrity_check`.
+  - `better-sqlite3` WAL connection manager + transactional `v1` migration runner (`workspaces` UUIDv4 IDs + `workspace.relocate`, `model_profiles` + `role_assignments`, `messages` `UNIQUE(thread_id, seq)` + `compaction_snapshots`, `audit_logs` `run_id`/`approval_id` correlation, content-full FTS5 `chunks_fts` + `IndexRepo` sync).
+  - `PathGuard` (Windows junction/symlink/UNC/case-insensitive containment + Protected Build & Script Manifest Policy), `SecretRedactor`, `CommandPolicyEngine` (Windows `^`/alias/LoLBin normalization & `shell: false` `argv[]` enforcement), `AuditLogger`.
+  - Named Pipe / UDS JSON-RPC 2.0 server with Win32 N-API helper (`CreateNamedPipeW` `FILE_FLAG_FIRST_PIPE_INSTANCE` + `PIPE_REJECT_REMOTE_CLIENTS` + User-SID DACL; POSIX `0600`), `stdin`-only startup `{ pipePath, authToken }` handshake, `auth.hello` HMAC `serverProof`, `ISecretResolver` abstraction, startup crash recovery (`'planning' | 'executing' | 'verifying'` → `'paused'`, `tool_invocations` `'running'` → `'cancelled'`, unpaired `tool_use` → synthetic error `tool_result`, stale PTY/command/browser cleanup), and ABI/native-addon startup validation.
+- **Exit Criteria**: Integration suite boots real `forge-daemon`, rejects unauthenticated connections, blocks path traversal/protected-manifest auto-edits/command injection vectors, passes crash-recovery synthetic `tool_result` tests, and passes DB `v1` migration (including `chunks_fts`) & `PRAGMA integrity_check`.
 
 ## Phase 2: Desktop Shell & Core IDE Workbench
 - **Goal**: Deliver a real, usable standalone IDE capable of editing files, searching, running integrated ConPTY terminals, and committing with Git.
-- **Modules**: `apps/desktop`, `apps/ui`, `packages/core-workspace` (FS/Watcher/Search/Git), `packages/core-terminal`.
+- **Modules**: `apps/desktop`, `apps/ui`, `packages/core-workspace` (FS/Watcher/Search/Git), `packages/core-terminal` (`CommandExecService`, `PtyManager`, Win32 Job Objects `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
 - **Deliverables**:
-  - Electron Main + `sandbox: true` Preload + `DaemonSupervisor` + `safeStorage` Vault.
-  - React Workbench with `dockview` split tabs, Explorer (`@parcel/watcher`), Monaco Editor (multi-tab, dirty tracking, save), `@vscode/ripgrep` search panel, Command Palette, Git status/diff/commit, and multi-tab `xterm.js` + `node-pty` ConPTY terminals.
+  - Electron Main + `sandbox: true` Preload + `DaemonSupervisor` (resolving bundled `node.exe` via `extraResources` in packaged builds, validating startup runtime) + `safeStorage` Vault + `workspace.relocate` moved-folder UI flow.
+  - React Workbench with `dockview` split tabs, Explorer (`@parcel/watcher`), Monaco Editor (multi-tab, dirty tracking, save), `@vscode/ripgrep` search panel, Command Palette, Git status/diff/commit, and multi-tab `xterm.js` + `node-pty` ConPTY terminals with Win32 Job Object process-tree cleanup.
 - **Exit Criteria**: Playwright `_electron` E2E test launches app, opens folder, edits & saves file on disk, executes real PowerShell/shell command in `xterm.js`, searches text with `rg`, passes Windows ConPTY flood/backpressure (`IPty.pause()`/`resume()` + `P0-RESP`/`P0-CTRL` preemption) integration test, and kills daemon cleanly on exit.
 
 ## Phase 3: Model Gateway, Single-Agent Runtime & Reversible Checkpoints
 - **Goal**: Enable real autonomous single-agent execution backed by configurable multi-provider LLM streaming, tool calling, approvals, and pre-edit checkpoints.
 - **Modules**: `packages/core-models`, `packages/core-tools` (FS/search/terminal/checkpoint tools), `packages/core-agent` (`AgentRuntimeFSM`, `ContextAssembler`, `LoopAndBudgetGuard`), Agent Sidebar UI.
 - **Deliverables**:
-  - `ModelGateway` + Anthropic, OpenAI, Gemini, and OpenAI-compatible adapters + token/cost ledger.
-  - `CheckpointService` (content-addressed pre-edit blobs + 1-click diff/revert).
-  - `AgentRuntimeFSM` supporting `start`, `pause`, `resume`, `cancel`, `retry`, `ApprovalGate` modal/banners, and output offloading (`>24 KB`).
+  - `ModelGateway` + Anthropic, OpenAI, Gemini, and OpenAI-compatible adapters + `role_assignments` (`planner`, `coder`, `fast`, `embedding`) + pre-stream-only `fallback_profile_id` chains + token/cost ledger.
+  - `CheckpointService` (content-addressed pre-edit blobs + 1-click diff/revert, protected-manifest diff review).
+  - `AgentRuntimeFSM` supporting `start`, `pause`, `resume`, `cancel`, `retry`, `ApprovalGate` modal/banners (including unconditional single-use prompts for protected build/script manifests), `compaction_snapshots`, and output offloading (`>24 KB`).
 - **Exit Criteria**: Integration & E2E tests using local HTTP/SSE test-harness model server verify full tool loop (read → edit → run test → fix failure → complete), approval denial handling, pause/resume across daemon restart, and atomic file rollback.
 
 ## Phase 4: Planning Engine, Artifacts System & Agent Manager ("Mission Control")
@@ -81,5 +81,5 @@ Each phase is strictly scoped, delivers end-to-end working vertical behavior (UI
 - **Deliverables**:
   - MCP `stdio` and Streamable HTTP manager UI + tool permission assignment.
   - Isolated `extension-host` worker process with manifest permission prompts.
-  - Packaged Windows installer (`NSIS` / `MSIX`), macOS/Linux CI builds, auto-update verification, full regression & performance audit.
-- **Exit Criteria**: Packaged binary installs cleanly on clean Windows environment, runs complete E2E smoke journey (IDE edit → terminal → agent plan → browser verify → checkpoint revert) with zero external dev-tool dependencies.
+  - Packaged Windows `win32-x64` installer (`NSIS` / `MSIX`) bundling signed Node.js `v22.x` (`extraResources` `node.exe`) and `asarUnpack` native addons (`*.node`, `@vscode/ripgrep`, `web-tree-sitter/*.wasm`), macOS/Linux CI builds, auto-update verification, full regression & performance audit.
+- **Exit Criteria**: Packaged binary installs cleanly on clean Windows `x64` environment (verifying `better-sqlite3`, `node-pty`, `@parcel/watcher`, and Win32 N-API helper under bundled `node.exe`), runs complete E2E smoke journey (IDE edit → terminal → agent plan → browser verify → checkpoint revert) with zero external dev-tool dependencies.

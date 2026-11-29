@@ -1,4 +1,6 @@
-# PHASE_0_ARCHITECTURE_READINESS.md — Formal Phase 0 Architecture Freeze Gate
+# PHASE_0_ARCHITECTURE_READINESS.md — Historical Pre-Implementation Phase 0 Freeze Gate
+
+*(Historical Pre-Phase-0 Snapshot dated 2026-11-30 prior to Phase 0 execution. Subsequent implementation and Wave 1 remediation are tracked in [PHASE_0_IMPLEMENTATION_REPORT.md](./PHASE_0_IMPLEMENTATION_REPORT.md) and [WAVE_1_DOCUMENTATION_REMEDIATION_REPORT.md](./WAVE_1_DOCUMENTATION_REMEDIATION_REPORT.md).)*
 
 **Assessment Date**: 2026-11-30  
 **Scope**: Phase 0 Readiness (`pnpm` + Turborepo monorepo scaffold, strict TS/ESLint boundaries, `packages/protocol` Zod contracts)  
@@ -6,10 +8,10 @@
 
 ---
 
-## 1. Final Wave 0 Status
+## 1. Final Wave 0 Status *(Pre-Implementation Snapshot)*
 
 **Wave 0 Status: COMPLETE.**  
-All Pre-Phase-0 remediation items defined in [FORGE_ARCHITECTURE_REMEDIATION_PLAN.md](./FORGE_ARCHITECTURE_REMEDIATION_PLAN.md) §6—plus all residual consistency and IPC queue/backpressure hardening requirements—have been resolved, cross-checked, and documented in [WAVE_0_REMEDIATION_REPORT.md](./WAVE_0_REMEDIATION_REPORT.md). Zero application code or monorepo files have been created, and Waves 1–4 items remain properly staged for post-Phase-0 remediation.
+All Pre-Phase-0 remediation items defined in [FORGE_ARCHITECTURE_REMEDIATION_PLAN.md](./FORGE_ARCHITECTURE_REMEDIATION_PLAN.md) §6—plus all residual consistency and IPC queue/backpressure hardening requirements—were resolved, cross-checked, and documented in [WAVE_0_REMEDIATION_REPORT.md](./WAVE_0_REMEDIATION_REPORT.md). **At the time of this pre-implementation freeze gate (before Phase 0 began)**, zero application code or monorepo files had yet been created, and Waves 1–4 items remained staged for post-Phase-0 remediation. *(Subsequent Phase 0 deliverables are documented in [PHASE_0_IMPLEMENTATION_REPORT.md](./PHASE_0_IMPLEMENTATION_REPORT.md).)*
 
 ---
 
@@ -41,8 +43,8 @@ All Pre-Phase-0 remediation items defined in [FORGE_ARCHITECTURE_REMEDIATION_PLA
 - **Obsolete / Contradictory Terminology**: `0` occurrences of `host.secret.get`, `host.dialog.openFolder`, `secret_vault_blobs`, `length-prefixed`, `stdin/env`, or `vault metadata` across all non-audit documentation.
 - **IPC Queue & Notification Completeness**: `100%` of server-push notifications in [API_SPECIFICATION.md](../specs/API_SPECIFICATION.md) §3.6 carry explicit `P1`/`P2` lane tags and `workspaceId`; zero unbounded outbound queues exist in either `c2d` or `d2h` direction.
 - **Status & Role Enum Parity**: `0` backend/protocol mismatches (`AgentRunStatus` + `MessageRole` + SQLite `CHECK` constraints synchronized).
-- **Documentation Hygiene & Link Integrity**: `0` broken relative `.md` links across `docs/`; `0` code files created; all project `.md` files stored inside categorized `docs/` subfolders per [DOCUMENTATION_RULES.md](../governance/DOCUMENTATION_RULES.md).
-- **Executable Verification Boundary**: Static doc checks passed cleanly; runtime protocol, ConPTY, Win32 DACL, and Electron tests remain executable gates for Phases 0–2.
+- **Documentation Hygiene & Link Integrity *(At Gate Date)***: `0` broken relative `.md` links across `docs/`; `0` code files created prior to Phase 0; all project `.md` files stored inside categorized `docs/` subfolders per [DOCUMENTATION_RULES.md](../governance/DOCUMENTATION_RULES.md). *(Post-Phase-0 implementation artifacts are tracked in [PHASE_0_IMPLEMENTATION_REPORT.md](./PHASE_0_IMPLEMENTATION_REPORT.md).)*
+- **Executable Verification Boundary *(At Gate Date)***: Static doc checks passed cleanly prior to Phase 0; runtime protocol Zod schema tests later executed in Phase 0 ([PHASE_0_IMPLEMENTATION_REPORT.md](./PHASE_0_IMPLEMENTATION_REPORT.md)), while runtime daemon, ConPTY, Win32 DACL, and Electron tests remain executable gates for Phases 1–2.
 
 ---
 
@@ -50,4 +52,4 @@ All Pre-Phase-0 remediation items defined in [FORGE_ARCHITECTURE_REMEDIATION_PLA
 
 ### **VERDICT: GO FOR PHASE 0**
 
-The architecture contracts for **Phase 0** (`pnpm` workspace + Turborepo scaffold, strict TS/ESLint acyclic module boundaries, and `packages/protocol` Zod contracts) are frozen, internally consistent, and safe to implement. **Do not begin Phase 1 implementation until Wave 1 documentation remediation (`AUD-001`, `AUD-002`, `AUD-004`, `AUD-005` DDL/recovery, `AUD-014`, `AUD-016` `audit_logs`, `AUD-018`, `AUD-019`) is executed.**
+The architecture contracts for **Phase 0** (`pnpm` workspace + Turborepo scaffold, strict TS/ESLint acyclic module boundaries, and `packages/protocol` Zod contracts) were frozen, internally consistent, and approved for Phase 0 at the time of this snapshot. **Do not begin Phase 1 implementation until Wave 1 documentation remediation (`AUD-001`, `AUD-002`, `AUD-004`, `AUD-005` DDL/recovery, `AUD-014`, `AUD-016` `audit_logs`, `AUD-018`, `AUD-019`) is executed and verified in [WAVE_1_DOCUMENTATION_REMEDIATION_REPORT.md](./WAVE_1_DOCUMENTATION_REMEDIATION_REPORT.md).**

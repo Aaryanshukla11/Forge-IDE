@@ -58,6 +58,15 @@ Every file read, write, edit, delete, search, and index operation passes through
 4. **Sensitive Dotfile Protection**:
    - `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `.git/config` (which may contain PAT credentials) are **excluded from automatic indexing** and require explicit elevated approval before agent read/write.
    - Forge IDE's own `%APPDATA%/ForgeIDE/` directory is strictly forbidden to agent file tools (only structured `ArtifactFileStore` API can write scoped artifacts).
+5. **Protected Build & Script Manifest Policy (`AUD-002`)**:
+   - To close the two-step write-then-execute prompt-injection vector (editing a manifest/script under `standard` auto-write and then running an allowlisted test command), edits/deletes targeting any **protected manifest or executable script** **always require explicit single-use user approval (`ApprovalGate`, overriding both `standard` and `trusted` auto-writes)**:
+     - Package/build/task manifests: `package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `turbo.json`, `Makefile`, `CMakeLists.txt`, `pyproject.toml`, `Cargo.toml`
+     - Tooling/test/bundler configs: `tsconfig*.json`, `*.config.{js,ts,mjs,cjs,mts,cts}` (e.g., `vitest.config.*`, `vite.config.*`, `eslint.config.*`)
+     - Automation, hooks & workspace overrides: `.github/workflows/**`, `.git/hooks/**`, `.husky/**`, `.vscode/**`, `.forge/**`
+     - Executable scripts: `*.ps1`, `*.psm1`, `*.psd1`, `*.bat`, `*.cmd`, `*.sh`
+   - **Permitted Actors & Detection**: Direct user edits saved from the UI Monaco editor (`actor = 'user'`) are permitted normally. Agent file tools (`write_file`, `edit_file`, `delete_file`) resolve the canonical path via `PathGuard` before execution and route matching paths unconditionally to `ApprovalGate` (`ask`, single-use `approved_once` — no session-wide auto-bypass).
+   - **Integrity & Drift Detection (Without Unapproved Crypto)**: Integrity relies strictly on existing approved primitives: `PathGuard` pre-write classification, `workspace.writeFile` `expectedSha256`, `CheckpointService` `before_sha256`/`after_sha256`, `indexed_files.sha256`, and `WatcherService` event correlation. If an agent rejects approval or attempts unauthorized modification, the tool fails closed (`-32002 SECURITY_POLICY_DENIED`) and logs an `AuditLogger` denial. If `WatcherService`/SHA-256 verification detects unexpected out-of-band modification to a protected manifest during an active run (e.g., via an indirect command) without a matching user save or approved `approval_requests` record, `standard`-mode auto-allow for verification commands degrades to `ask` for that run until the user inspects the diff.
+   - **Git & Rollback Interaction**: `git_commit` requires explicit user approval unless `trusted`; `.git/hooks/**` and `.git/config` are protected; multi-agent `git worktree` merges (`Phase 7`) and `checkpoint.revert` targeting protected files surface explicit diff previews and approval confirmation before modifying protected paths.
 
 ---
 
@@ -70,15 +79,28 @@ Every file read, write, edit, delete, search, and index operation passes through
 | **`standard` (Default)** | Auto-allow | Auto-allow (checkpointed) | Auto-allow workspace test/lint allowlist | Prompt every time |
 | **`trusted`** | Auto-allow | Auto-allow (checkpointed) | Auto-allow non-high-risk commands | High-risk patterns & external MCP still prompt! |
 
-### 5.2 Deterministic Command Risk Classifier (`CommandPolicyEngine`)
-Regardless of mode, every command string is tokenized and inspected before execution:
-- **Always Blocked / Critical Escalation**:
-  - Recursive/root deletions (`rm -rf /`, `del /s /q C:\`, `Format-Volume`)
-  - Pipe-to-shell downloads (`curl ... | sh`, `wget ... | bash`, `Invoke-WebRequest | iex`)
-  - Encoded obfuscation (`powershell -enc`, `-EncodedCommand`)
-  - Credential/system store access (`reg query`, `cmdkey`, `security dump-keychain`, `/etc/shadow`)
-  - Destructive Git ops (`git push --force`, `git reset --hard` outside isolated agent worktree)
-  - Multi-command chaining (`&&`, `;`, `|`, backticks, `$()`) containing any non-allowlisted binary triggers explicit approval review.
+### 5.2 Deterministic Command Risk Classifier (`CommandPolicyEngine`) & Windows Normalization (`AUD-014`)
+
+> **Policy Validation vs. OS Isolation Boundary**: `CommandPolicyEngine` provides **pre-execution policy classification**, and **Win32 Job Objects** (`ADR-009`) provide **process-group tracking and reliable process-tree teardown**. **Job Objects are NOT a security sandbox**—processes spawned under a basic Job Object retain the user's Windows security token, filesystem ACLs, and network reachability; OS security boundaries remain governed by pre-execution approval, `PathGuard`, environment sanitization, and user OS privileges.
+
+1. **Supported Execution Modes & Mandatory `shell: false`**:
+   - **Direct Executable Mode (`shell: false`, preferred)**: Structured `{ executable, args[], cwd }` spawned via Win32 `CreateProcess` semantics with zero intermediate shell interpolation. `shell: false` is **mandatory** for all internal Git CLI calls (`GitService`, `GitWorktreeCoordinator`), bundled tools (`@vscode/ripgrep`), and all auto-allowed `standard`-mode verification runs.
+   - **Explicit Shell Invocation Mode**: Free-form shell expressions (`pwsh.exe -NoProfile -NonInteractive -Command ...` or `cmd.exe /d /s /c ...`) are **never** auto-allowed as silent `shell: true` spawns; shell-string invocations require explicit user `ApprovalGate` review unless decomposed into a single allowlisted `shell: false` binary invocation.
+   - **User Interactive vs. Agent Sessions**: User-owned interactive `PtySession`s (`owner = 'user'` in `xterm.js`) run the user's chosen shell (`pwsh`, `powershell`, `cmd`, `bash`) under direct human control; agents cannot inject input into `owner = 'user'` terminals. Agent `CommandExec` and `owner = 'agent'` `PtySession`s pass through `CommandPolicyEngine` + `ApprovalGate`, receive sanitized `env`, enforce bounded buffers/timeouts, and display read-only (`Stop`-only) to the UI.
+2. **Why Regex/String Matching Alone Is Insufficient & Normalization Boundaries**:
+   - Naive regex scanning on raw command strings fails on Windows because `cmd.exe` interprets `^` caret escapes (`p^owershell`), `%VAR%` expansion, quoting permutations, and `/c` chaining (`&`, `&&`, `||`, `|`, `>`), while PowerShell accepts arbitrary flag prefixes (`-e`, `-ec`, `-en`, `-encodedcommand`), built-in aliases (`iex`, `irm`, `iwr`, `icm`, `saps`), subexpressions (`$()`), and LoLBins (`certutil`, `mshta`, `rundll32`, `reg`, `bitsadmin`, `cscript`, `wscript`).
+   - Therefore `CommandPolicyEngine` strips Windows `^` carets, normalizes ASCII case and executable basenames (stripping directory prefixes and `.exe`/`.cmd`/`.bat`/`.ps1` extensions), detects PowerShell aliases/encoded flags and LoLBins, and **fails closed** (`ask` approval — or `deny` for critical signatures below) whenever ANY shell metacharacter, variable expansion, unparseable quoting, or non-allowlisted binary appears.
+3. **Always Blocked / Critical Escalation**:
+   - Recursive/root deletions (`rm -rf /`, `del /s /q C:\`, `Format-Volume`)
+   - Pipe-to-shell downloads (`curl ... | sh`, `wget ... | bash`, `Invoke-WebRequest | iex`, `irm ... | iex`)
+   - Encoded PowerShell obfuscation (`powershell`/`pwsh` with `-e`, `-ec`, `-enc`, `-EncodedCommand`, or aliases `iex`, `irm`, `iwr`, `icm`, `saps`)
+   - Windows LoLBins & credential/system store tools (`certutil`, `mshta`, `rundll32`, `bitsadmin`, `reg query`, `cmdkey`, `security dump-keychain`, `/etc/shadow`)
+   - Destructive Git ops (`git push --force`, `git reset --hard` outside isolated agent worktree)
+   - Multi-command chaining (`&`, `&&`, `;`, `|`, backticks, `$()`, redirections `>`/`>>`) triggers explicit approval review (`ask`).
+4. **Win32 Job Object Lifecycle & Teardown Failures**:
+   - `ProcessTreeReaper` (`packages/core-terminal`) creates a dedicated Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (never setting breakaway allow flags) via the daemon's Win32 N-API helper and binds every agent `CommandExec` / `owner = 'agent'` `PtySession` root process immediately on spawn (`taskkill /PID <pid> /T /F` acts as secondary fallback; legacy `wmic.exe` is prohibited).
+   - Cancellation (`$/cancelRequest`, `terminal.killCommand`, `agent.cancelRun`), timeout expiry, or daemon exit/crash closes the Job Object handle cleanly, terminating the entire descendant process tree.
+   - If Job Object attachment fails at spawn, the process is terminated immediately (`-32603` / `-32005`) rather than running untracked; if tree termination fails, the failure is logged to `AuditLogger` / daemon diagnostics (`command_executions` marked timed out/error) and surfaced in the UI terminal card with leftover PID warnings.
 
 ### 5.3 Process Environment Sanitization
 - Before spawning user terminals or agent commands, `forge-daemon` constructs a clean child `env` object stripping any inherited daemon tokens (`FORGE_DAEMON_TOKEN`—which production launches never place in `env`) and any cached provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` if injected internally by Forge IDE).
@@ -106,11 +128,13 @@ Regardless of mode, every command string is tokenized and inspected before execu
 
 ---
 
-## 8. Immutable Audit Trail
+## 8. Immutable Audit Trail (`AUD-016`)
 
-All sensitive actions emit structured records into `workspace.db` `audit_logs`:
-- Actor (`user` | `agent:<runId>` | `system`)
-- Action (`file.write`, `file.delete`, `cmd.exec`, `browser.nav`, `approval.decide`, `checkpoint.revert`, `mcp.invoke`)
-- Target path / redacted command / origin URL
-- Outcome (`allowed` | `denied` | `succeeded` | `failed`)
-- Timestamp & correlation `runId` / `approvalId`.
+All security-relevant and mutating actions emit structured records written exclusively inside `forge-daemon` by **`AuditLogger`** (`packages/core-security` → `AuditRepo` in `packages/core-persistence`) into `workspace.db` `audit_logs`:
+
+- **Row Identity & Ordering**: Monotonic `id INTEGER PRIMARY KEY AUTOINCREMENT` paired with `created_at` (Unix epoch ms); queries order deterministically via `ORDER BY created_at DESC, id DESC`.
+- **Correlation Columns (`run_id`, `approval_id`)**:
+  - `run_id` (`TEXT NULL` FK → `agent_runs(id)`): Populated on every agent-initiated action (`file.write`, `file.delete`, `cmd.exec`, `browser.nav`, `approval.decide`, `checkpoint.revert`, `mcp.invoke`); **`NULL`** only for direct user workbench actions (`actor = 'user'`) or daemon system events (`actor = 'system'`).
+  - `approval_id` (`TEXT NULL` FK → `approval_requests(id)`): Populated on every `approval.decide` decision and approval-authorized execution; **`NULL`** for auto-allowed read/verification tools, direct user actions, or denials blocked before creating an `approval_requests` row. Missing optional correlation never prevents writing the audit entry.
+- **Fields**: `actor` (`user` | `agent:<runId>` | `system`), `action`, `SecretRedactor`-scrubbed `target` path / redacted command / origin URL, `outcome` (`allowed` | `denied` | `succeeded` | `failed`), `detail_json`, `run_id`, `approval_id`, `created_at`.
+- **Retention & Integrity**: Append-only during normal runtime (`UPDATE`/`DELETE` not exposed over RPC); optional user-initiated export or age-based pruning (`>180 days`) in Settings (`DATABASE_DESIGN.md` §4).

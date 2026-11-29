@@ -68,15 +68,15 @@ Forge IDE empowers software engineers to collaborate with autonomous AI coding a
 | ID | Requirement | Priority | Acceptance Criteria |
 | :--- | :--- | :--- | :--- |
 | `FR-MDL-01` | Multi-Provider Abstraction | P0 | Unified streaming interface supporting Anthropic, OpenAI, Google Gemini, and OpenAI-compatible local/custom base URLs (Ollama, LM Studio, vLLM). |
-| `FR-MDL-02` | Per-Role Model Selection | P1 | Configure distinct models for Planner, Coder, Fast Worker, and Embedding roles with fallback chains. |
-| `FR-MDL-03` | Context & Token Accounting | P0 | Track input, output, cache-read/write, and reasoning tokens per turn/run; compute estimated USD cost; enforce model context window compaction before overflow. |
+| `FR-MDL-02` | Per-Role Model Selection | P1 | Configure distinct validated profiles for Planner (`planner`), Coder (`coder`), Fast Worker (`fast`), and Embedding (`embedding`) roles with capability checks and pre-stream-only fallback chains. |
+| `FR-MDL-03` | Context & Token Accounting | P0 | Track input, output, cache-read/write, and reasoning tokens per turn/run; compute estimated USD cost; enforce atomic model context window compaction snapshots before overflow. |
 
 ### 2.8 Human Control & Security (`FR-SEC`)
 | ID | Requirement | Priority | Acceptance Criteria |
 | :--- | :--- | :--- | :--- |
-| `FR-SEC-01` | Policy-Based Tool Approvals | P0 | Configurable permission modes (`Strict`, `Standard`, `Trusted Workspace`) with per-tool & command-pattern allow/ask/deny rules. |
+| `FR-SEC-01` | Policy-Based Tool Approvals | P0 | Configurable permission modes (`Strict`, `Standard`, `Trusted Workspace`) with per-tool & normalized command rules, plus unconditional single-use approval for protected build/script manifests and executable scripts. |
 | `FR-SEC-02` | Pre-Edit Checkpoints & Rollback | P0 | Automatic snapshot of original file bytes before first agent modification in a turn; 1-click file or turn rollback in UI. |
-| `FR-SEC-03` | Visibility & Auditability | P0 | Every file edit, shell command, browser navigation, and approval decision logged to append-only audit table with timestamps and actor IDs. |
+| `FR-SEC-03` | Visibility & Auditability | P0 | Every file edit, shell command, browser navigation, and approval decision logged by daemon `AuditLogger` to append-only `audit_logs` with timestamps, actor IDs, and nullable `run_id`/`approval_id` correlation. |
 
 ---
 

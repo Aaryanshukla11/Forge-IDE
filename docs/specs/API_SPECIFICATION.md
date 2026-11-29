@@ -176,6 +176,8 @@ export interface AgentRunDto {
 }
 ```
 
+> **Wave 1 Protocol Sync Note (`AUD-016` & `AUD-019`)**: In `DATABASE_DESIGN.md` (`v1`), `workspaces.id` is a persistent lowercase **UUIDv4** minted by `forge-daemon` and `audit_logs` includes nullable `run_id` and `approval_id` correlation columns. Because Wave 1 is strictly documentation-only (Phase 0 `packages/protocol` remains frozen until Phase 1 starts), `AuditEntrySchema` (`runId: string | null`, `approvalId: string | null`) and strict UUIDv4 validation (`WorkspaceSummarySchema.id.uuid()`) plus `workspace.relocate` will be applied cleanly in `packages/protocol` as the first pre-migration sync step of Phase 1.
+
 ### 3.3 Phase-Staged RPC Catalog (Wave 0 Governance)
 Protocol contracts freeze incrementally per phase so later-phase RPCs never block Phase 0/1 scaffolding:
 
@@ -193,11 +195,12 @@ Protocol contracts freeze incrementally per phase so later-phase RPCs never bloc
 
 #### Session, Subscriptions & Audit (Phase 0/1)
 - `session.subscribe({ workspaceIds: string[], includeGlobal?: boolean })` → `{ subscribedWorkspaceIds: string[] }` (filters server-push notifications per window/client connection)
-- `audit.list({ workspaceId, runId?, action?, limit?, cursor? })` → `{ entries[], nextCursor? }`
+- `audit.list({ workspaceId, runId?, approvalId?, action?, limit?, cursor? })` → `{ entries[], nextCursor? }` *(entries ordered deterministically by `(createdAt DESC, id DESC)` and include nullable `runId` / `approvalId` per `AUD-016`)*
 - `vault.secretChanged({ secretRef, action: 'updated' | 'deleted' })` *(Client → Daemon notification emitted by Electron Main after mutating `vault.json` so daemon invalidates any transient in-memory key reference)*
 
 #### Workspace & Filesystem
-- `workspace.open({ rootPath })` → `{ workspace, gitStatus, indexStatus }`
+- `workspace.open({ rootPath })` → `{ workspace, gitStatus, indexStatus }` *(Daemon canonicalizes `rootPath`, deduplicates Windows case/symlink variants, returns existing UUIDv4 or mints a new UUIDv4 `workspace.id`, and runs boot crash-recovery before marking workspace ready)*
+- `workspace.relocate({ workspaceId, newRootPath })` → `{ workspace }` *(Phase 1/2 addition per `AUD-019`: updates `workspaces.root_path` cleanly while preserving `workspaceId` UUIDv4 and all `workspace.db` history; rejects `-32003 RESOURCE_CONFLICT` if `newRootPath` belongs to another workspace)*
 - `workspace.close({ workspaceId })` → `{ ok: true }`
 - `workspace.listRecent()` → `{ workspaces[] }`
 - `workspace.tree({ workspaceId, dirPath?, depth? })` → `{ entries[] }`
@@ -236,7 +239,7 @@ Protocol contracts freeze incrementally per phase so later-phase RPCs never bloc
 - `terminal.getScrollback({ sessionId })` → `{ data }`
 
 #### Models & Settings
-- `models.listProviders()` / `models.upsertProvider(...)` / `models.testProvider({ providerId })`
+- `models.listProviders()` / `models.upsertProvider(...)` / `models.testProvider({ providerId })` / role & fallback profile resolution (`planner`, `coder`, `fast`, `embedding` + acyclic `fallbackProfileId` chain depth `<= 3`; detailed Wave 3 RPC schemas in `AUD-013`/`AUD-016`)
 - `settings.get({ scope })` / `settings.update({ scope, patch })`
 
 ### 3.5 Reverse Host Bridge Methods (Daemon → Electron Main, `d2h:` IDs)
@@ -293,9 +296,9 @@ export interface ToolDefinition<TInput extends z.ZodTypeAny, TOutput extends z.Z
 
 ### Core Built-in Tools Exposed to Agents
 1. **Workspace & Search**: `list_dir`, `find_files`, `grep_search`, `read_file` (line-bounded), `get_symbols`, `semantic_search`.
-2. **File Mutation (Checkpoint-backed)**: `write_file`, `edit_file` (exact search/replace or line-patch), `delete_file`.
-3. **Git**: `git_status`, `git_diff`, `git_log`, `git_commit` (always approval-gated unless explicitly trusted).
-4. **Terminal**: `run_command` (bounded `CommandExec`), `start_background_process` (`PtySession` tracked by `sessionId`), `read_process_output`, `stop_process`.
+2. **File Mutation (Checkpoint-backed)**: `write_file`, `edit_file` (exact search/replace or line-patch), `delete_file` *(writes/deletes targeting protected build/script manifests force single-use `ApprovalGate` approval even in `standard` / `trusted` workspace modes per `SECURITY_ARCHITECTURE.md` §4.5)*.
+3. **Git**: `git_status`, `git_diff`, `git_log`, `git_commit` (always approval-gated unless explicitly trusted; `.git/hooks/**` and `.git/config` remain protected).
+4. **Terminal**: `run_command` (bounded `CommandExec` preferring structured `{ executable, args[], cwd }` with mandatory `shell: false` for allowlisted commands, explicit approval for shell-string expressions, and Win32 Job Object attachment `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `start_background_process` (`PtySession` tracked by `sessionId`), `read_process_output`, `stop_process`.
 5. **Browser (`IBrowserController`)**: `browser_open`, `browser_navigate`, `browser_snapshot` (returns indexed AXTree refs `[ref=e1]` + viewport URL/title), `browser_click`, `browser_type`, `browser_scroll`, `browser_wait`, `browser_screenshot`, `browser_console_logs`, `browser_network_logs`, `browser_request_human_handoff`.
 6. **Planning, Artifacts & Multi-Agent**: `create_plan`, `update_plan_step`, `revise_plan`, `create_artifact`, `ask_user`, `spawn_subagent`, `send_agent_message`.
 
@@ -335,3 +338,7 @@ export interface IModelProvider {
   healthCheck(signal: AbortSignal): Promise<{ ok: boolean; latencyMs: number; error?: string }>;
 }
 ```
+
+### Model Role Selection & Fallback Invariants (`AUD-018`)
+- `ModelGateway` validates user-defined provider/profile definitions (`context_window > 0`, `0 < max_output_tokens <= context_window`, acyclic `fallback_profile_id` depth `<= 3`, required HTTP(S) `base_url` on `openai_compatible`, capability matching for `supports_tools` / `supports_vision` / `supports_reasoning` / `supports_embeddings`), resolving secrets solely at call time via `ISecretResolver`.
+- **Pre-Stream-Only Fallback Rule**: Automatic fallback along `fallback_profile_id` is permitted **only before any partial output delta (`text_delta`, `reasoning_delta`, `tool_call_*`) has been emitted** (e.g., disabled provider, missing secret, pre-stream `401`/`403`, rate limit `429`, or `5xx`/connect timeout). Once partial stream output has started, `ModelGateway` **must not** splice a second model mid-response; instead, it aborts the turn cleanly and lets `AgentRuntimeFSM` retry on a fresh turn from persisted history or transition to `'paused'`/`'failed'` (`-32004`).

@@ -28,7 +28,8 @@ docs/
     ├── FORGE_ARCHITECTURE_REMEDIATION_PLAN.md
     ├── WAVE_0_REMEDIATION_REPORT.md
     ├── PHASE_0_ARCHITECTURE_READINESS.md
-    └── PHASE_0_IMPLEMENTATION_REPORT.md
+    ├── PHASE_0_IMPLEMENTATION_REPORT.md
+    └── WAVE_1_DOCUMENTATION_REMEDIATION_REPORT.md
 ```
 
 ## Quick Index
@@ -51,3 +52,4 @@ docs/
 | **Audits** | [WAVE_0_REMEDIATION_REPORT.md](./audits/WAVE_0_REMEDIATION_REPORT.md) | Wave 0 pre-Phase-0 contract changes, validation results, and Phase 0 Go verdict |
 | **Audits** | [PHASE_0_ARCHITECTURE_READINESS.md](./audits/PHASE_0_ARCHITECTURE_READINESS.md) | Formal Phase 0 freeze gate: resolved blockers, deferred Waves 1–4, GO verdict |
 | **Audits** | [PHASE_0_IMPLEMENTATION_REPORT.md](./audits/PHASE_0_IMPLEMENTATION_REPORT.md) | Phase 0 monorepo scaffold, protocol contracts, quality gates, and verification report |
+| **Audits** | [WAVE_1_DOCUMENTATION_REMEDIATION_REPORT.md](./audits/WAVE_1_DOCUMENTATION_REMEDIATION_REPORT.md) | Wave 1 architecture documentation remediation (`AUD-001`, `AUD-002`, `AUD-004`, `AUD-005`, `AUD-014`, `AUD-016`, `AUD-018`, `AUD-019`) |

@@ -22,7 +22,13 @@ This document evaluates technical alternatives for each subsystem, documents con
 | **Tauri v2 (Rust + WebView2)** | Small installer (`~10 MB`), low shell RAM (`~60 MB`), native Rust ecosystem. | **Dealbreaker for Integrated Browser**: WebView2/WKWebView lacks cross-platform unified CDP inside embedded panes (WKWebView on macOS/Linux has zero CDP), forcing external Playwright windows or platform-specific COM hacks. Dual-language UI↔Core boundary adds friction. | Rejected |
 | **Local Web App + Browser Tab** | Fastest bootstrap. | Cannot host OS `safeStorage`, reliable multi-tab native ConPTY without external server lifecycle, or embedded controllable browser view inside IDE panes (cross-origin `iframe` blocks most sites via `X-Frame-Options` / CSP!). | Rejected |
 
-**Key Architectural Insight**: Placing `forge-daemon` as a standalone **Node.js `v22` subprocess** (NOT inside Electron's Node ABI!) means native addons like `better-sqlite3`, `node-pty`, and `@parcel/watcher` compile once for standard Node `v22` ABI—completely eliminating `electron-rebuild` ABI mismatches!
+**Key Architectural Insight (`AUD-001` Wave 1 Lock)**: Placing `forge-daemon` as a standalone **Node.js `v22.18+` (`v22.x` LTS, V8 `NODE_MODULE_VERSION 127`) subprocess**—and bundling a signed official `node.exe` (`win32-x64`) inside `apps/desktop/resources/bin/` via `electron-builder` `extraResources` (never `ELECTRON_RUN_AS_NODE=1`)—means NAN/V8 native addons (`better-sqlite3`, `node-pty`) and Node-API (`N-API`) addons (`@parcel/watcher`, Win32 native helper) build against standard Node `v22` ABI once without `@electron/rebuild`!
+
+### Native Addon ABI, Target Architectures & Dev/Prod Parity (`AUD-001`)
+- **Supported Windows Architecture**: **`win32-x64` (`x86_64`)** is the supported Windows baseline (matching `PROJECT_CONTEXT.md` §2; `win32-arm64` is unverified and excluded from Phase 1/2 installer targets).
+- **ABI Split Accuracy**: `better-sqlite3` and `node-pty` bind against **NAN / V8 C++ ABI (`NODE_MODULE_VERSION 127` for Node `v22.x`)** and therefore require prebuilds or compilation matching `Node v22.x` major ABI (`v22.18+` baseline; patch/minor updates remain on ABI `127`, while major Node upgrades require coordinated lockfile/prebuild bumps). `@parcel/watcher` and Forge's minimal Win32 native helper (providing `CreateNamedPipeW` DACLs + Win32 Job Objects) bind against **Node-API (`N-API` v9+)** via MSVC (`Visual Studio BuildTools`) or prebuilt `win32-x64` artifacts for patch/major ABI resilience.
+- **Dev vs. Prod Runtime**: Development launches `apps/daemon` via the workstation's verified `Node >=22.18.0` runtime (`tsx` / compiled `dist`). Packaged production installers resolve `path.join(process.resourcesPath, 'bin', 'node.exe')` (Windows `x64`) bundled via `extraResources`, never using ambient `PATH` `node` or `process.execPath` (`ELECTRON_RUN_AS_NODE`). All `.node` binaries, `@vscode/ripgrep` (`rg.exe`), `web-tree-sitter/*.wasm`, and daemon assets reside unpacked outside `app.asar` (`asarUnpack`).
+- **Startup Validation**: `DaemonSupervisor` verifies bundled `node.exe` exists before spawn and validates `auth.hello` `daemonVersion`/`protocolVersion`, while `apps/daemon` fails fast on load if `process.versions.modules !== '127'` (or required native `.node` addons fail to load), surfacing an actionable diagnostic without silent fallback to ambient system Node.
 
 ---
 
@@ -82,7 +88,7 @@ This document evaluates technical alternatives for each subsystem, documents con
 | **Vitest** | Fast TypeScript unit & daemon integration tests (real SQLite + real ConPTY + local HTTP mock model server). |
 | **Playwright (`_electron`)** | End-to-end desktop application tests driving the actual Electron window, Monaco, terminals, and IPC. |
 | **ESLint (flat config) + Prettier + `tsc --noEmit`** | Strict static analysis, circular-dependency rules (`eslint-plugin-import` boundaries), formatting. |
-| **Electron Builder / Electron Forge** | Cross-platform desktop packaging, code-signing hooks, and bundled `forge-daemon` + `@vscode/ripgrep` asset packaging. |
+| **Electron Builder / Electron Forge** | Cross-platform desktop packaging, code-signing hooks, `extraResources` bundled `node.exe` (`v22.x` `win32-x64`), `asarUnpack` native addons (`*.node`, `@vscode/ripgrep`, `web-tree-sitter/*.wasm`), and `forge-daemon` assets. |
 
 ---
 
