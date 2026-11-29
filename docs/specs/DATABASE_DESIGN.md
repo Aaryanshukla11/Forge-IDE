@@ -340,11 +340,11 @@ CREATE TABLE IF NOT EXISTS terminal_sessions (
   cwd TEXT NOT NULL,
   pid INTEGER,
   process_start_time_ms INTEGER,
-  status TEXT NOT NULL CHECK (status IN ('active','exited','killed')), -- Compatible with Phase 0 TerminalSessionSummarySchema
+  status TEXT NOT NULL CHECK (status IN ('active','exited','killed','unconfirmed_orphan')), -- AUD-005: unconfirmed_orphan distinct from confirmed killed
   termination_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (termination_state IN ('not_applicable','confirmed_dead','unconfirmed_orphan')), -- AUD-005: explicit unconfirmed orphan tracking when OS cleanup cannot be verified
   exit_code INTEGER,
   created_at INTEGER NOT NULL,
-  ended_at INTEGER
+  ended_at INTEGER               -- Daemon-side control record end timestamp (bounds daemon session handle; does NOT certify OS process exited when termination_state='unconfirmed_orphan')
 );
 
 CREATE TABLE IF NOT EXISTS command_executions (
@@ -362,7 +362,7 @@ CREATE TABLE IF NOT EXISTS command_executions (
   duration_ms INTEGER,
   output_artifact_id TEXT REFERENCES artifacts(id) ON DELETE SET NULL,
   started_at INTEGER NOT NULL,
-  ended_at INTEGER
+  ended_at INTEGER               -- Daemon-side control record end timestamp (does NOT mean OS process exited when termination_state='unconfirmed_orphan')
 );
 
 CREATE TABLE IF NOT EXISTS browser_sessions (
@@ -508,8 +508,8 @@ CREATE TABLE IF NOT EXISTS chunk_embeddings (
        - Execute inside one `BEGIN IMMEDIATE` SQLite transaction (`WHERE stage = 'db_reconcile_pending'`):
          1. Transition stale `agent_runs` (`status IN ('planning','executing','verifying')`) → `status = 'paused'`, `previous_status = status`, `error_code = 'DAEMON_RESTARTED'`, `error_message = 'Interrupted by unexpected daemon restart'` (`awaiting_approval` and `waiting_on_human` remain untouched).
          2. Transition stale `tool_invocations` (`status = 'running'`) → `status = 'interrupted'` (**never** `'cancelled'` or `'succeeded'`), persisting `side_effect_uncertainty = CASE WHEN idempotency_class = 'idempotent' THEN 'none' ELSE 'indeterminate' END`, `termination_state = <Stage 1 verdict>`, `recovered_by_recovery_id = recoveryId`, `completed_at = recoveryTime`, and `error_text` noting indeterminate external state (plus explicit unconfirmed-termination notice when `termination_state = 'unconfirmed_orphan'`).
-         3. Reconcile open OS sessions using Stage 1 verdicts: update `terminal_sessions` (`status = 'active'` → `status = 'killed'`, `termination_state = <Stage 1 verdict>`, `ended_at = recoveryTime`), open `command_executions` (`ended_at IS NULL` → `termination_state = <Stage 1 verdict>`, `ended_at = recoveryTime`), and `browser_sessions` (`status = 'active'` → `'closed'`, `closed_at = recoveryTime`).
-         4. Record durable system audit event in `audit_logs` (`actor = 'system'`, `action = 'daemon.crash_recovery'`, `outcome = CASE WHEN anyUnconfirmedOrphan THEN 'failed' ELSE 'succeeded' END`) surfacing `'unconfirmed_orphan'` PID warnings clearly in the UI.
+         3. Reconcile open OS sessions using Stage 1 verdicts: update `terminal_sessions` (`status = CASE WHEN <Stage 1 verdict> = 'confirmed_dead' THEN 'killed' ELSE 'unconfirmed_orphan' END`, `termination_state = <Stage 1 verdict>`, `ended_at = recoveryTime`), open `command_executions` (`ended_at IS NULL` → `termination_state = <Stage 1 verdict>`, `ended_at = recoveryTime`), and `browser_sessions` (`status = 'active'` → `'closed'`, `closed_at = recoveryTime`). Processes classified as `unconfirmed_orphan` are **NEVER** marked `status = 'killed'`.
+         4. Record durable system audit event in `audit_logs` (`actor = 'system'`, `action = 'daemon.crash_recovery'`, `outcome = CASE WHEN anyUnconfirmedOrphan THEN 'failed' ELSE 'succeeded' END`, `detail_json` containing `{ unconfirmedOrphans: [...] }`) surfacing `'unconfirmed_orphan'` PID warnings clearly in the UI.
          5. Advance stage: `UPDATE daemon_recovery_runs SET stage = 'thread_repair_pending', updated_at = ? WHERE id = ?;`
        - *Crash safety*: Failure before commit rolls back Stage 2 atomically; failure after commit resumes cleanly at Stage 3 without duplicating Stage 2 updates.
      - **Stage 3 (`'thread_repair_pending'` — Idempotent Synthetic `tool_result` Repair Tx)**:
@@ -518,6 +518,17 @@ CREATE TABLE IF NOT EXISTS chunk_embeddings (
          2. Append sequential `role = 'tool'` messages (`seq = MAX(seq) + 1`, guarded by `UNIQUE(thread_id, seq)`) containing synthetic `tool_result` blocks with **`isError: true`** and explicit text: `"[INTERRUPTED] Execution stopped by unexpected daemon restart; external side effects are indeterminate and completion/success is NOT confirmed."` (appending `" WARNING: Child process termination could not be confirmed; inspect running OS processes before retrying."` when `termination_state = 'unconfirmed_orphan'`). Synthetic `tool_result` blocks **never** imply success.
          3. Advance stage: `UPDATE daemon_recovery_runs SET stage = 'completed', updated_at = ?, completed_at = ? WHERE id = ?;`
        - *Crash safety*: Repeated crashes mid-Stage 3 either roll back the uncommitted message insert or skip already-paired `callId`s on retry, converging deterministically to `'completed'`.
+4. **Daemon-Side Session Closure vs. OS Process Termination & Reconciliation Semantics**:
+   - **Control Record Closure vs. OS Exit**: `ended_at` in `terminal_sessions` and `command_executions` strictly records the timestamp when the **daemon-side tracking control record was closed** (streams detached and local handle freed). For normal completions, `ended_at` coincides with observed OS process exit. For crash recovery where the process was classified as `unconfirmed_orphan`, `ended_at` records the moment recovery closed the daemon control record; **`ended_at` does NOT mean or certify that the OS process has exited**.
+   - **Status Ambiguity Prohibition**: A process classified as `unconfirmed_orphan` must **never** be represented as confirmed killed. Its `status` is explicitly `'unconfirmed_orphan'` and its `termination_state` is `'unconfirmed_orphan'`.
+   - **UI & Audit Representation**:
+     - *UI*: The terminal panel renders an amber/red warning banner for every `'unconfirmed_orphan'` session showing PID, command line, and: `"Warning: Process PID <pid> ('<command>') could not be confirmed terminated after daemon restart. The process may still be running in the background. Check Windows Task Manager or run taskkill /PID <pid> /T /F to inspect or terminate."* The session badge explicitly displays `Unconfirmed Orphan` (never `Killed` or `Exited`).
+     - *Audit*: `audit_logs` records `action = 'daemon.crash_recovery'` with `outcome = 'failed'` and details `{ unconfirmedOrphans: [{ pid, sessionId, command }] }`.
+   - **Reconciliation Upon Later Probe**:
+     - On subsequent background health checks or workspace re-open, the daemon's `ProcessReconciliationWatchdog` re-probes lingering `(pid, process_start_time_ms)` targets.
+     - If verified dead (PID non-existent, or PID creation timestamp has changed indicating the previous instance exited): `terminal_sessions.status` transitions from `'unconfirmed_orphan'` to `'killed'`, `termination_state` transitions from `'unconfirmed_orphan'` to `'confirmed_dead'`, `command_executions.termination_state` transitions to `'confirmed_dead'`, a system audit log `action = 'daemon.orphan_reconciled'` with `outcome = 'succeeded'` is recorded, and the UI warning banner is cleared.
+   - **Repeated Crash Idempotency**:
+     - If the daemon crashes repeatedly while sessions remain in `'unconfirmed_orphan'`, Stage 1 re-probes the lingering PIDs cleanly; Stage 2 does not regress or re-kill already-closed sessions, preserving the `'unconfirmed_orphan'` state until verified dead, with zero duplicate messages or corrupted transactions.
 
 ### 5.3 FTS5 Synchronization, Concrete SQL & Rollback (`AUD-004`)
 - `chunks_fts` uses content-full FTS5 (`relative_path`, `symbol_name`, `content`) initialized in `workspace.db` `v1` migrations (`chunks_fts.rowid = code_chunks.id`). All SQL statements below execute inside `IndexRepo`'s single-writer `BEGIN IMMEDIATE` transactions (`db.transaction(...).immediate()`):
