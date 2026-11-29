@@ -10,8 +10,8 @@ import {
   isRendererRpcMethodAllowed,
 } from '../src/index.js';
 
-describe('Auth handshake, workspace notifications, and Phase 0/1 RPC contracts', () => {
-  it('validates stdin daemon bootstrap, auth.hello, and session.subscribe contracts', () => {
+describe('Auth, subscription, notification, and Phase 0/1 RPC Zod schemas', () => {
+  it('validates stdin daemon bootstrap, auth.hello, and session.subscribe schemas', () => {
     const validToken = 'a'.repeat(64);
     const validNonce = 'b'.repeat(32);
 

@@ -11,7 +11,7 @@ export const RPC_ERROR_CODES = {
   PROVIDER_FAILURE: -32004,
   OPERATION_TIMEOUT_OR_CANCELLED: -32005,
   IPC_BACKPRESSURE_OVERFLOW: -32006,
-  IPC_CONNECTION_CLOSED: -32006,
+  IPC_CONNECTION_CLOSED: -32007,
 } as const;
 
 export const RpcErrorCodeSchema = z.union([
@@ -25,6 +25,7 @@ export const RpcErrorCodeSchema = z.union([
   z.literal(RPC_ERROR_CODES.PROVIDER_FAILURE),
   z.literal(RPC_ERROR_CODES.OPERATION_TIMEOUT_OR_CANCELLED),
   z.literal(RPC_ERROR_CODES.IPC_BACKPRESSURE_OVERFLOW),
+  z.literal(RPC_ERROR_CODES.IPC_CONNECTION_CLOSED),
 ]);
 export type RpcErrorCode = z.infer<typeof RpcErrorCodeSchema>;
 
@@ -42,6 +43,12 @@ export class ProtocolError extends Error {
   public readonly data: unknown;
 
   public constructor(code: RpcErrorCode, message: string, data?: unknown) {
+    if (!RpcErrorCodeSchema.safeParse(code).success) {
+      throw new RangeError(`Unsupported JSON-RPC error code: ${String(code)}`);
+    }
+    if (message.trim().length === 0) {
+      throw new RangeError('ProtocolError message must be a non-empty string');
+    }
     super(message);
     this.name = 'ProtocolError';
     this.code = code;
@@ -65,10 +72,21 @@ export function serializeProtocolError(
   error: JsonRpcErrorObject;
 } {
   if (error instanceof ProtocolError) {
+    const rpcError = error.toRpcErrorObject();
+    if (JsonRpcErrorObjectSchema.safeParse(rpcError).success) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: rpcError,
+      };
+    }
     return {
       jsonrpc: '2.0',
       id,
-      error: error.toRpcErrorObject(),
+      error: {
+        code: RPC_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Invalid protocol error payload',
+      },
     };
   }
 
@@ -84,7 +102,8 @@ export function serializeProtocolError(
     };
   }
 
-  const message = error instanceof Error ? error.message : 'Internal protocol error';
+  const rawMessage = error instanceof Error ? error.message : '';
+  const message = rawMessage.trim().length > 0 ? rawMessage : 'Internal protocol error';
   return {
     jsonrpc: '2.0',
     id,
