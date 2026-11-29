@@ -1,0 +1,18 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/protocol" },
+    { "path": "./packages/core-persistence" },
+    { "path": "./packages/core-security" },
+    { "path": "./packages/core-models" },
+    { "path": "./packages/core-workspace" },
+    { "path": "./packages/core-terminal" },
+    { "path": "./packages/core-browser" },
+    { "path": "./packages/core-tools" },
+    { "path": "./packages/core-agent" },
+    { "path": "./packages/extension-host" },
+    { "path": "./apps/daemon" },
+    { "path": "./apps/desktop" },
+    { "path": "./apps/ui" }
+  ]
+}

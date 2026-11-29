@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    { "path": "../protocol" },
+    { "path": "../core-persistence" },
+    { "path": "../core-security" },
+    { "path": "../core-workspace" },
+    { "path": "../core-terminal" },
+    { "path": "../core-browser" }
+  ]
+}

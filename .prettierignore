@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.tsbuildinfo
+docs/
+.agents/
+*.zip
+pnpm-lock.yaml

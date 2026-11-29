@@ -1,0 +1,36 @@
+{
+  "name": "forge-ide-monorepo",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "packageManager": "pnpm@9.10.0",
+  "engines": {
+    "node": ">=22.18.0",
+    "pnpm": ">=9.10.0"
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck && tsc -p tsconfig.eslint.json --noEmit",
+    "lint": "pnpm run lint:eslint && pnpm run lint:boundaries && pnpm run lint:docs && pnpm run format:check",
+    "lint:eslint": "eslint .",
+    "lint:boundaries": "node scripts/check-architecture-boundaries.mjs",
+    "lint:docs": "node scripts/check-docs-rules.mjs",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "clean": "turbo run clean"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.7",
+    "eslint": "^10.16.0",
+    "eslint-import-resolver-typescript": "^4.4.5",
+    "eslint-plugin-boundaries": "^7.4.5",
+    "eslint-plugin-import-x": "^4.18.1",
+    "prettier": "^3.10.1",
+    "turbo": "^2.11.13",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
+  }
+}
