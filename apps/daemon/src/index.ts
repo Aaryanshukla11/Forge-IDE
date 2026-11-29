@@ -3,3 +3,7 @@ import { PROTOCOL_VERSION } from '@forge/protocol';
 export const APP_ID = '@forge/daemon' as const;
 export const ARCHITECTURE_LAYER = 5 as const;
 export const TARGET_PROTOCOL_VERSION = PROTOCOL_VERSION;
+
+export * from './bootstrap.js';
+export * from './auth-handler.js';
+export * from './ipc-server.js';
