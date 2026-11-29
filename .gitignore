@@ -13,3 +13,4 @@ Thumbs.db
 *.db-wal
 *.db-shm
 vault.json
+*.md
