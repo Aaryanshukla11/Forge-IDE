@@ -226,6 +226,21 @@ CREATE TABLE IF NOT EXISTS compaction_snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_compaction_thread_seq ON compaction_snapshots(thread_id, up_to_seq DESC);
 
+CREATE TABLE IF NOT EXISTS daemon_recovery_runs (
+  id TEXT PRIMARY KEY,
+  workspace_boot_token TEXT NOT NULL, -- Nonce identifying daemon boot owning/resuming recovery (AUD-005)
+  stage TEXT NOT NULL CHECK (stage IN (
+    'os_probe_pending',      -- Stage 1: probing/terminating lingering OS child processes outside SQLite tx
+    'db_reconcile_pending',  -- Stage 2: SQLite immediate tx transitioning runs, tools, sessions & uncertainty
+    'thread_repair_pending', -- Stage 3: SQLite immediate tx appending synthetic interrupted tool_result blocks
+    'completed'              -- Recovery finished; safe for workspace.open & user-initiated run resume
+  )),
+  os_cleanup_summary_json TEXT NOT NULL DEFAULT '{}', -- Recorded per-target verdict ('confirmed_dead' | 'unconfirmed_orphan' | 'not_applicable')
+  started_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS tool_invocations (
   id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
@@ -233,7 +248,11 @@ CREATE TABLE IF NOT EXISTS tool_invocations (
   tool_name TEXT NOT NULL,
   permission_tier TEXT NOT NULL,
   args_json TEXT NOT NULL,
-  status TEXT NOT NULL,          -- 'pending_approval'|'running'|'succeeded'|'failed'|'denied'|'cancelled'
+  idempotency_class TEXT NOT NULL DEFAULT 'non_idempotent' CHECK (idempotency_class IN ('idempotent','non_idempotent')), -- AUD-005: only explicitly established idempotent ops may auto-retry
+  status TEXT NOT NULL CHECK (status IN ('pending_approval','running','succeeded','failed','denied','cancelled','interrupted')), -- 'interrupted' (daemon crash) distinct from explicit 'cancelled'
+  side_effect_uncertainty TEXT NOT NULL DEFAULT 'none' CHECK (side_effect_uncertainty IN ('none','indeterminate','confirmed_clean','confirmed_mutated')), -- AUD-005 persisted external uncertainty
+  termination_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (termination_state IN ('not_applicable','confirmed_dead','unconfirmed_orphan')), -- AUD-005 OS process kill confirmation
+  recovered_by_recovery_id TEXT REFERENCES daemon_recovery_runs(id) ON DELETE SET NULL,
   result_summary TEXT,
   offloaded_artifact_id TEXT,
   duration_ms INTEGER,
@@ -242,6 +261,7 @@ CREATE TABLE IF NOT EXISTS tool_invocations (
   completed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tools_run ON tool_invocations(run_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_tools_status ON tool_invocations(status);
 
 CREATE TABLE IF NOT EXISTS approval_requests (
   id TEXT PRIMARY KEY,
@@ -318,7 +338,10 @@ CREATE TABLE IF NOT EXISTS terminal_sessions (
   run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
   shell TEXT NOT NULL,
   cwd TEXT NOT NULL,
-  status TEXT NOT NULL,          -- 'active'|'exited'|'killed'
+  pid INTEGER,
+  process_start_time_ms INTEGER,
+  status TEXT NOT NULL CHECK (status IN ('active','exited','killed')), -- Compatible with Phase 0 TerminalSessionSummarySchema
+  termination_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (termination_state IN ('not_applicable','confirmed_dead','unconfirmed_orphan')), -- AUD-005: explicit unconfirmed orphan tracking when OS cleanup cannot be verified
   exit_code INTEGER,
   created_at INTEGER NOT NULL,
   ended_at INTEGER
@@ -331,6 +354,9 @@ CREATE TABLE IF NOT EXISTS command_executions (
   command_redacted TEXT NOT NULL,
   cwd TEXT NOT NULL,
   policy_decision TEXT NOT NULL,
+  pid INTEGER,
+  process_start_time_ms INTEGER,
+  termination_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (termination_state IN ('not_applicable','confirmed_dead','unconfirmed_orphan')),
   exit_code INTEGER,
   timed_out INTEGER NOT NULL DEFAULT 0,
   duration_ms INTEGER,
@@ -363,6 +389,16 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_run ON audit_logs(run_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_approval ON audit_logs(approval_id);
+
+CREATE TABLE IF NOT EXISTS protected_manifest_baselines (
+  relative_path TEXT PRIMARY KEY,
+  baseline_sha256 TEXT,          -- Last user-verified or approved SHA-256 (NULL if newly created unapproved file)
+  observed_sha256 TEXT,          -- Latest SHA-256 seen on disk (NULL if deleted)
+  state TEXT NOT NULL DEFAULT 'clean' CHECK (state IN ('clean','drift_detected','pending_reconciliation')), -- AUD-002 persistent reconciliation state
+  detected_by TEXT CHECK (detected_by IS NULL OR detected_by IN ('pre_exec_hash','post_exec_hash','watcher','user_save','approved_tool')),
+  last_run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+  updated_at INTEGER NOT NULL
+);
 ```
 
 ### 3.5 Codebase Index, Symbols, FTS5 & Vector Embeddings
@@ -439,27 +475,137 @@ CREATE TABLE IF NOT EXISTS chunk_embeddings (
 - **Canonical Path Deduplication**: Prior to registration or lookup, `root_path` is resolved via `PathGuard` / `fs.realpathSync.native` and compared case-insensitively on Windows (`LOWER(root_path)`) so symlink/casing aliases resolve to the same `workspaces.id` instead of creating duplicate entries.
 - **Folder Move / Rename Preservation**: Because workspace storage resides under `%APPDATA%/ForgeIDE/workspaces/<workspace.id>/`, relocating a workspace updates `workspaces.root_path` (and `name`/`vcs_type`) via `workspace.relocate` without altering `<workspace.id>` or losing `workspace.db` threads, artifacts, or checkpoints. Relocating onto a path already claimed by a different `workspaces.id` rejects with `-32003 RESOURCE_CONFLICT`.
 
-### 5.2 Conversation Ordering, Compaction & Boot Crash Recovery (`AUD-005`)
+### 5.2 Conversation Ordering, Compaction & Multi-Stage Crash Recovery (`AUD-005`)
 1. **Message Sequencing**:
    - `MessageRepo.appendMessage` executes inside an immediate single-writer SQLite transaction (`BEGIN IMMEDIATE` via `db.transaction(...).immediate()`), computing `seq = COALESCE(MAX(seq), -1) + 1` per `thread_id`.
    - Concurrent in-daemon append attempts serialize cleanly through the single writer connection; explicit out-of-order/duplicate `seq` inserts fail `UNIQUE(thread_id, seq)` (`-32003 RESOURCE_CONFLICT`).
 2. **Compaction Snapshots**:
    - Compaction executes atomically inside one SQLite transaction: (a) mark prior uncompacted rows `SET is_compacted = 1 WHERE thread_id = ? AND seq <= ? AND role != 'compaction_summary'`, (b) insert a `messages` row with `role = 'compaction_summary'`, `seq = up_to_seq + 1`, `is_compacted = 0`, and `content_json = [{ type: 'compaction_summary', summaryText, compactedUpToSeq: up_to_seq }]`, and (c) insert the matching `compaction_snapshots` row referencing `summary_message_id` and `up_to_seq`.
    - On restart, `ContextAssembler` queries the latest `compaction_snapshots` row (`ORDER BY up_to_seq DESC LIMIT 1`) + uncompacted tail messages (`is_compacted = 0 AND seq > up_to_seq`) in `O(1)` lookup time.
-3. **Orphaned Tool-Call & Stale-Run Recovery Transaction**:
-   - Executed by `forge-daemon` during workspace boot **before** resuming agent runs or dispatching new turns:
-     - Transition every `agent_runs` row with `status IN ('planning','executing','verifying')` to `status = 'paused'`, preserving `previous_status = status`, `error_code = 'DAEMON_RESTARTED'`, and `error_message = 'Interrupted by unexpected daemon restart'` (`awaiting_approval` and `waiting_on_human` runs remain paused in their human-wait state).
-     - Transition any `tool_invocations` row with `status = 'running'` to `status = 'cancelled'`, setting `error_text = 'Interrupted by unexpected daemon restart'` and `completed_at = recoveryTime` (**never** `'succeeded'`).
-     - Scan uncompacted `messages` for any `assistant` `tool_use` `callId` without a subsequent matching `tool_result` block in the same thread, and insert a sequential `role = 'tool'` synthetic `tool_result` block (`isError: true`, `outputText: '[INTERRUPTED] Tool execution was interrupted by an unexpected daemon restart; state is indeterminate. Verify files/commands before retrying.'`).
-     - Close stale runtime-owned records whose child PIDs cannot survive daemon death: transition `terminal_sessions.status = 'active'` → `'killed'`, open `command_executions` (`ended_at IS NULL`) → mark `ended_at = recoveryTime`, and `browser_sessions.status = 'active'` → `'closed'`.
+3. **`tool_invocations` State-Transition & Idempotency Rules**:
+   - **`'interrupted'` vs. `'cancelled'`**:
+     - `'cancelled'` is recorded **only** for controlled, explicit user/run cancellation (`agent.cancelRun`, `terminal.killCommand`, `$/cancelRequest`) completed before daemon exit.
+     - `'interrupted'` is recorded **only** during crash recovery when a `'running'` invocation was severed by unexpected daemon death/restart.
+   - **Valid Transitions**:
+     - `pending_approval` → `running` *(user approved)* | `denied` *(user denied)* | `cancelled` *(run cancelled while awaiting approval)*. On daemon crash while `agent_runs.status = 'awaiting_approval'`, `'pending_approval'` rows have NOT executed (`side_effect_uncertainty = 'none'`) and stay `'pending_approval'`.
+     - `running` → `succeeded` *(confirmed completion)* | `failed` *(tool returned error or non-zero exit)* | `cancelled` *(explicit cancel completed)* | `interrupted` *(daemon crash recovery only)*.
+     - Terminal states (`succeeded`, `failed`, `denied`, `cancelled`, `interrupted`): immutable terminal records; crash recovery NEVER promotes `'interrupted'` to `'succeeded'` or rewrites already-terminal rows.
+   - **No Automatic Retry of Non-Idempotent Tools**:
+     - Interrupted invocations with `idempotency_class = 'non_idempotent'` (all file mutations `write_file`/`edit_file`/`delete_file`, `run_command`/`start_background_process`, `git_commit`, browser clicks/submits, external MCP tools) **MUST NOT** be automatically retried on boot or run resume unless idempotency has been explicitly established (`idempotency_class = 'idempotent'`, restricted to read-only inspection calls such as `read_file`, `list_dir`, `grep_search`, `find_files`, `git_status`, `git_diff`, `git_log`). Non-idempotent runs pause (`agent_runs.status = 'paused'`, `error_code = 'DAEMON_RESTARTED'`) for user/agent verification before re-issuing side effects.
+4. **Durable Multi-Stage Recovery (OS Cleanup Strictly Separated from SQLite Transactions)**:
+   - SQLite commits and external OS process probing/killing are **NOT atomic together**. `RecoveryService` executes ordered, crash-reentrant stages persisted in `daemon_recovery_runs` **before** `workspace.open` resumes runs or accepts new agent turns:
+     - **Stage 0 (Discovery / Reentrant Resume)**: Look up any `daemon_recovery_runs` row with `stage != 'completed'`, or scan for active stale state (`agent_runs.status IN ('planning','executing','verifying')`, `tool_invocations.status = 'running'`, open `terminal_sessions` / `command_executions` / `browser_sessions`, or unpaired uncompacted `tool_use` blocks). If an incomplete `daemon_recovery_runs` row already exists from a prior crashed recovery, **resume from its persisted `stage`** (updating `workspace_boot_token` and `updated_at`); if clean, recovery finishes with zero mutations.
+     - **Stage 1 (`'os_probe_pending'` — External Process Verification & Cleanup Outside SQLite Lock)**:
+       - Query open `terminal_sessions` (`status = 'active'`), open `command_executions` (`ended_at IS NULL`), and `browser_sessions` (`status = 'active'`).
+       - Outside any SQLite transaction, verify each persisted OS target (`pid`, `process_start_time_ms`) and terminate any lingering descendant process that survived Job Object closure (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), closing stale browser contexts.
+       - Classify every OS target explicitly:
+         - `'confirmed_dead'` *(Win32 Job Object closed/absent, `ESRCH`, or matching `pid` verified exited after termination)*
+         - `'unconfirmed_orphan'` *(process still running after terminate timeout, `EPERM`, missing PID identity, or PID reuse mismatch — daemon MUST NOT claim clean termination)*
+         - `'not_applicable'` *(no child OS process associated with tool/session)*
+       - Commit Stage 1 progress in SQLite: `UPDATE daemon_recovery_runs SET os_cleanup_summary_json = ?, stage = 'db_reconcile_pending', updated_at = ? WHERE id = ?;`
+       - *Crash safety*: A crash anywhere in Stage 1 leaves `stage = 'os_probe_pending'`; the next boot re-runs Stage 1 OS probes cleanly without mutating DB history prematurely.
+     - **Stage 2 (`'db_reconcile_pending'` — Single Immediate SQLite Reconciliation Tx, Zero OS Calls Inside)**:
+       - Execute inside one `BEGIN IMMEDIATE` SQLite transaction (`WHERE stage = 'db_reconcile_pending'`):
+         1. Transition stale `agent_runs` (`status IN ('planning','executing','verifying')`) → `status = 'paused'`, `previous_status = status`, `error_code = 'DAEMON_RESTARTED'`, `error_message = 'Interrupted by unexpected daemon restart'` (`awaiting_approval` and `waiting_on_human` remain untouched).
+         2. Transition stale `tool_invocations` (`status = 'running'`) → `status = 'interrupted'` (**never** `'cancelled'` or `'succeeded'`), persisting `side_effect_uncertainty = CASE WHEN idempotency_class = 'idempotent' THEN 'none' ELSE 'indeterminate' END`, `termination_state = <Stage 1 verdict>`, `recovered_by_recovery_id = recoveryId`, `completed_at = recoveryTime`, and `error_text` noting indeterminate external state (plus explicit unconfirmed-termination notice when `termination_state = 'unconfirmed_orphan'`).
+         3. Reconcile open OS sessions using Stage 1 verdicts: update `terminal_sessions` (`status = 'active'` → `status = 'killed'`, `termination_state = <Stage 1 verdict>`, `ended_at = recoveryTime`), open `command_executions` (`ended_at IS NULL` → `termination_state = <Stage 1 verdict>`, `ended_at = recoveryTime`), and `browser_sessions` (`status = 'active'` → `'closed'`, `closed_at = recoveryTime`).
+         4. Record durable system audit event in `audit_logs` (`actor = 'system'`, `action = 'daemon.crash_recovery'`, `outcome = CASE WHEN anyUnconfirmedOrphan THEN 'failed' ELSE 'succeeded' END`) surfacing `'unconfirmed_orphan'` PID warnings clearly in the UI.
+         5. Advance stage: `UPDATE daemon_recovery_runs SET stage = 'thread_repair_pending', updated_at = ? WHERE id = ?;`
+       - *Crash safety*: Failure before commit rolls back Stage 2 atomically; failure after commit resumes cleanly at Stage 3 without duplicating Stage 2 updates.
+     - **Stage 3 (`'thread_repair_pending'` — Idempotent Synthetic `tool_result` Repair Tx)**:
+       - Execute inside one `BEGIN IMMEDIATE` SQLite transaction (`WHERE stage = 'thread_repair_pending'`):
+         1. Scan uncompacted `messages` (`is_compacted = 0`) per thread for every `assistant` `tool_use` `callId` lacking a later matching `tool_result` block in that thread (checking existing `tool_result` blocks guarantees idempotency across repeated runs).
+         2. Append sequential `role = 'tool'` messages (`seq = MAX(seq) + 1`, guarded by `UNIQUE(thread_id, seq)`) containing synthetic `tool_result` blocks with **`isError: true`** and explicit text: `"[INTERRUPTED] Execution stopped by unexpected daemon restart; external side effects are indeterminate and completion/success is NOT confirmed."` (appending `" WARNING: Child process termination could not be confirmed; inspect running OS processes before retrying."` when `termination_state = 'unconfirmed_orphan'`). Synthetic `tool_result` blocks **never** imply success.
+         3. Advance stage: `UPDATE daemon_recovery_runs SET stage = 'completed', updated_at = ?, completed_at = ? WHERE id = ?;`
+       - *Crash safety*: Repeated crashes mid-Stage 3 either roll back the uncommitted message insert or skip already-paired `callId`s on retry, converging deterministically to `'completed'`.
 
-### 5.3 FTS5 Synchronization & Rebuild (`AUD-004`)
-- `chunks_fts` uses content-full FTS5 (`relative_path`, `symbol_name`, `content`) initialized in `workspace.db` `v1` migrations (relying on bundled `better-sqlite3` SQLite FTS5 + `unicode61` tokenizer support). No SQLite triggers are used because `relative_path` lives on `indexed_files`, not `code_chunks`.
-- Inside `IndexRepo`'s single-writer transaction per indexed file:
-  1. Delete previous FTS rows: `DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM code_chunks WHERE file_id = ?);`
-  2. Replace `code_chunks` rows and insert matching `chunks_fts` entries explicitly with `rowid = code_chunks.id`: `INSERT INTO chunks_fts(rowid, relative_path, symbol_name, content) VALUES (?, ?, ?, ?);`
-- File deletion/rename cleans up `chunks_fts` entries before cascading `indexed_files` deletes (`ON DELETE CASCADE` on `code_chunks`).
-- Recovery / Rebuild: `INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild');` rebuilds internal FTS5 b-trees; on detected FTS corruption, `IndexRepo` clears `indexed_files`/`chunks_fts` and triggers incremental SHA-256 re-index.
+### 5.3 FTS5 Synchronization, Concrete SQL & Rollback (`AUD-004`)
+- `chunks_fts` uses content-full FTS5 (`relative_path`, `symbol_name`, `content`) initialized in `workspace.db` `v1` migrations (`chunks_fts.rowid = code_chunks.id`). All SQL statements below execute inside `IndexRepo`'s single-writer `BEGIN IMMEDIATE` transactions (`db.transaction(...).immediate()`):
+1. **File Path Rename & Metadata Update** *(content `sha256` unchanged; preserves `code_chunks.id` and `chunk_embeddings`)*:
+```sql
+UPDATE indexed_files
+SET relative_path = :newPath, language = :language, byte_size = :byteSize, mtime_ms = :mtimeMs, indexed_at = :now
+WHERE id = :fileId;
+
+UPDATE chunks_fts
+SET relative_path = :newPath
+WHERE rowid IN (SELECT id FROM code_chunks WHERE file_id = :fileId);
+```
+2. **Incremental Chunk Update** *(reuse/update modified chunks by `chunk_index`, remove truncated tail, insert new chunks)*:
+```sql
+-- Remove tail chunks no longer present in the edited file BEFORE deleting code_chunks:
+DELETE FROM chunks_fts
+WHERE rowid IN (SELECT id FROM code_chunks WHERE file_id = :fileId AND chunk_index >= :newChunkCount);
+DELETE FROM code_chunks WHERE file_id = :fileId AND chunk_index >= :newChunkCount;
+
+-- For each modified chunk whose rowid (= code_chunks.id) already exists:
+UPDATE code_chunks
+SET start_line = :startLine, end_line = :endLine, symbol_name = :symbolName, content = :content, content_sha256 = :contentSha256
+WHERE id = :chunkId AND file_id = :fileId;
+
+UPDATE chunks_fts
+SET relative_path = :relativePath, symbol_name = :symbolName, content = :content
+WHERE rowid = :chunkId;
+
+-- For any newly appended chunk (capture lastInsertRowid as :newChunkId):
+INSERT INTO code_chunks (file_id, chunk_index, start_line, end_line, symbol_name, content, content_sha256)
+VALUES (:fileId, :chunkIndex, :startLine, :endLine, :symbolName, :content, :contentSha256);
+INSERT INTO chunks_fts (rowid, relative_path, symbol_name, content)
+VALUES (:newChunkId, :relativePath, :symbolName, :content);
+```
+3. **File Delete**:
+```sql
+-- Delete FTS rows explicitly before CASCADE deletes code_chunks & chunk_embeddings:
+DELETE FROM chunks_fts
+WHERE rowid IN (SELECT id FROM code_chunks WHERE file_id = :fileId);
+
+DELETE FROM indexed_files WHERE id = :fileId;
+```
+4. **Full File Re-Index** *(file bytes or AST grammar changed; replaces all symbols/chunks/FTS for `relative_path`)*:
+```sql
+INSERT INTO indexed_files (relative_path, language, byte_size, mtime_ms, sha256, indexed_at)
+VALUES (:relativePath, :language, :byteSize, :mtimeMs, :sha256, :now)
+ON CONFLICT(relative_path) DO UPDATE SET
+  language = excluded.language,
+  byte_size = excluded.byte_size,
+  mtime_ms = excluded.mtime_ms,
+  sha256 = excluded.sha256,
+  indexed_at = excluded.indexed_at;
+-- :fileId := SELECT id FROM indexed_files WHERE relative_path = :relativePath
+
+DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM code_chunks WHERE file_id = :fileId);
+DELETE FROM code_chunks WHERE file_id = :fileId;
+DELETE FROM code_symbols WHERE file_id = :fileId;
+
+INSERT INTO code_symbols (file_id, name, kind, start_line, end_line, signature)
+VALUES (:fileId, :name, :kind, :startLine, :endLine, :signature);
+
+-- Per extracted chunk (capture lastInsertRowid as :chunkId):
+INSERT INTO code_chunks (file_id, chunk_index, start_line, end_line, symbol_name, content, content_sha256)
+VALUES (:fileId, :chunkIndex, :startLine, :endLine, :symbolName, :content, :contentSha256);
+INSERT INTO chunks_fts (rowid, relative_path, symbol_name, content)
+VALUES (:chunkId, :relativePath, :symbolName, :content);
+```
+5. **FTS5 Rebuild & Consistency Repair**:
+```sql
+-- Rebuild internal FTS5 inverted b-tree structures and verify integrity:
+INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild');
+INSERT INTO chunks_fts(chunks_fts) VALUES ('integrity-check');
+
+-- Repair drifted chunks_fts rows from relational tables inside a single immediate transaction:
+DELETE FROM chunks_fts;
+INSERT INTO chunks_fts(rowid, relative_path, symbol_name, content)
+SELECT c.id, f.relative_path, c.symbol_name, c.content
+FROM code_chunks AS c
+JOIN indexed_files AS f ON f.id = c.file_id;
+```
+6. **Transaction Rollback When Indexing Fails**:
+   - Every indexing batch runs inside SQLite WAL `BEGIN IMMEDIATE ... COMMIT` (`db.transaction(...).immediate()`). If parsing throws, a constraint fails, or an error aborts mid-file/mid-batch, SQLite executes `ROLLBACK`, atomically reverting changes to `indexed_files`, `code_symbols`, `code_chunks`, `chunk_embeddings`, AND FTS5 shadow tables (`chunks_fts_*`) together—preserving exact prior `sha256` and lexical state so subsequent indexing retries cleanly.
+7. **FTS Synchronization After `checkpoint.revert`**:
+   - Upon `CheckpointService.revert()`, `WorkspaceManager` synchronously dispatches the reverted `paths[]` directly to `IndexRepo` (not relying solely on debounced FS watcher arrival):
+     - Reverted newly-created file (`existed_before = 0`, deleted on disk) → runs **SQL #3 (Delete)**.
+     - Reverted modified/deleted file (`existed_before = 1`, restored to `before_sha256` on disk) → re-chunks restored file content and runs **SQL #4 (Full File Re-Index)** atomically inside one transaction.
+- **Future Runtime Verification Requirement *(Not Implemented or Executed in Wave 1)***: Runtime TypeScript / `better-sqlite3` `IndexRepo` tests verifying multi-file incremental updates, mid-transaction failure rollback, `checkpoint.revert` synchronous resync, and `PRAGMA integrity_check` are mandatory **Phase 1 (`packages/core-persistence`) & Phase 5 (`packages/core-workspace`) implementation test requirements** (`vitest`).
 
 ### 5.4 Audit Log Correlation & Ordering (`AUD-016`)
 - `AuditLogger` (`packages/core-security` → `AuditRepo` in `packages/core-persistence`) is the sole writer to `audit_logs` inside `forge-daemon`.
@@ -470,3 +616,8 @@ CREATE TABLE IF NOT EXISTS chunk_embeddings (
 ### 5.5 Model Profile Deletion, Roles & Fallbacks (`AUD-018`)
 - Validated by `ModelGateway` on profile upsert: `context_window > 0`, `0 < max_output_tokens <= context_window`, non-negative pricing, valid `provider_type`, acyclic `fallback_profile_id` chain (`depth <= 3`), and required `base_url` for `openai_compatible` (with optional `secret_ref`).
 - Deleting a profile sets referencing `fallback_profile_id` columns to `NULL` (`ON DELETE SET NULL`), removes `role_assignments` entries (`ON DELETE CASCADE`), and leaves historical `workspace.db` `agent_runs.model_profile_id` strings intact for timeline inspection. Resuming a run whose `model_profile_id` no longer exists falls back cleanly to the current `role_assignments` profile for that run's role or pauses cleanly with `-32004 PROVIDER_FAILURE`.
+
+### 5.6 Protected Manifest Hash Baselines & Reconciliation (`AUD-002`)
+- `protected_manifest_baselines` persists cryptographic SHA-256 baselines and drift states (`'clean'`, `'drift_detected'`, `'pending_reconciliation'`) across daemon restarts inside `workspace.db`.
+- Baseline initialization/updates to `'clean'` occur **only** on workspace baseline scan, direct `actor = 'user'` UI saves, `approved_once` protected-manifest tool writes, or explicit user reconciliation approval (`Accept` updating `baseline_sha256 := observed_sha256`, or `Revert` restoring `baseline_sha256` from `CheckpointService`). Agent tools never self-promote a `'drift_detected'`/`'pending_reconciliation'` row back to `'clean'`.
+- While **any** row exists with `state != 'clean'`, `ApprovalGate` hard-halts verification and command auto-execution in both `standard` and `trusted` workspace modes per [SECURITY_ARCHITECTURE.md](../architecture/SECURITY_ARCHITECTURE.md) §4.5.

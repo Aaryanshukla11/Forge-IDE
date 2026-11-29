@@ -101,7 +101,7 @@ Supports unlimited horizontal/vertical split editor groups and draggable tabs of
 
 - **State Separation**:
   - `useWorkbenchStore` (Zustand, localStorage/workspace UI prefs): open layout JSON, active tabs, sidebar widths, theme, command palette history.
-  - `useDaemonStore` (Zustand fed by JSON-RPC events): workspaces keyed by persistent UUIDv4 `workspace.id` (preserving open layouts/threads across folder relocation via `workspace.relocate`), active runs (surfacing daemon-recovered `'paused'` runs and synthetic interrupted `tool_result` cards), thread timelines, plans, pending approvals, artifacts, terminal metadata, and index status.
+  - `useDaemonStore` (Zustand fed by JSON-RPC events): workspaces keyed by persistent UUIDv4 `workspace.id` (preserving open layouts/threads across folder relocation via `workspace.relocate`), active runs (surfacing daemon-recovered `'paused'` runs, `'interrupted'` tool cards with `unconfirmed_orphan` PID warnings where OS teardown was unconfirmed, and synthetic `isError: true` `tool_result` cards — plus Protected Manifest Drift Reconciliation banners requiring explicit Accept/Revert approval before resuming), thread timelines, plans, pending approvals, artifacts, terminal metadata, and index status.
 - **High-Frequency Stream Coalescing**:
   - Incoming `agent.message.delta` and `terminal.data` notifications push into mutable frame buffers and flush into React state once per `requestAnimationFrame` (~16 ms), preventing React re-render storms during fast token generation or verbose `npm install` terminal output.
 - **Virtualized Lists**:

@@ -22,13 +22,17 @@ This document evaluates technical alternatives for each subsystem, documents con
 | **Tauri v2 (Rust + WebView2)** | Small installer (`~10 MB`), low shell RAM (`~60 MB`), native Rust ecosystem. | **Dealbreaker for Integrated Browser**: WebView2/WKWebView lacks cross-platform unified CDP inside embedded panes (WKWebView on macOS/Linux has zero CDP), forcing external Playwright windows or platform-specific COM hacks. Dual-language UI↔Core boundary adds friction. | Rejected |
 | **Local Web App + Browser Tab** | Fastest bootstrap. | Cannot host OS `safeStorage`, reliable multi-tab native ConPTY without external server lifecycle, or embedded controllable browser view inside IDE panes (cross-origin `iframe` blocks most sites via `X-Frame-Options` / CSP!). | Rejected |
 
-**Key Architectural Insight (`AUD-001` Wave 1 Lock)**: Placing `forge-daemon` as a standalone **Node.js `v22.18+` (`v22.x` LTS, V8 `NODE_MODULE_VERSION 127`) subprocess**—and bundling a signed official `node.exe` (`win32-x64`) inside `apps/desktop/resources/bin/` via `electron-builder` `extraResources` (never `ELECTRON_RUN_AS_NODE=1`)—means NAN/V8 native addons (`better-sqlite3`, `node-pty`) and Node-API (`N-API`) addons (`@parcel/watcher`, Win32 native helper) build against standard Node `v22` ABI once without `@electron/rebuild`!
+**Key Architectural Insight (`AUD-001` Wave 1 Lock)**: Running `forge-daemon` as an out-of-process **Node.js `v22` LTS (`>=22.18.0 <23.0.0`, `NODE_MODULE_VERSION 127`)** child process separates native addon ABIs from Electron's V8 build—avoiding `@electron/rebuild` and forbidding `ELECTRON_RUN_AS_NODE=1`.
 
-### Native Addon ABI, Target Architectures & Dev/Prod Parity (`AUD-001`)
-- **Supported Windows Architecture**: **`win32-x64` (`x86_64`)** is the supported Windows baseline (matching `PROJECT_CONTEXT.md` §2; `win32-arm64` is unverified and excluded from Phase 1/2 installer targets).
-- **ABI Split Accuracy**: `better-sqlite3` and `node-pty` bind against **NAN / V8 C++ ABI (`NODE_MODULE_VERSION 127` for Node `v22.x`)** and therefore require prebuilds or compilation matching `Node v22.x` major ABI (`v22.18+` baseline; patch/minor updates remain on ABI `127`, while major Node upgrades require coordinated lockfile/prebuild bumps). `@parcel/watcher` and Forge's minimal Win32 native helper (providing `CreateNamedPipeW` DACLs + Win32 Job Objects) bind against **Node-API (`N-API` v9+)** via MSVC (`Visual Studio BuildTools`) or prebuilt `win32-x64` artifacts for patch/major ABI resilience.
-- **Dev vs. Prod Runtime**: Development launches `apps/daemon` via the workstation's verified `Node >=22.18.0` runtime (`tsx` / compiled `dist`). Packaged production installers resolve `path.join(process.resourcesPath, 'bin', 'node.exe')` (Windows `x64`) bundled via `extraResources`, never using ambient `PATH` `node` or `process.execPath` (`ELECTRON_RUN_AS_NODE`). All `.node` binaries, `@vscode/ripgrep` (`rg.exe`), `web-tree-sitter/*.wasm`, and daemon assets reside unpacked outside `app.asar` (`asarUnpack`).
-- **Startup Validation**: `DaemonSupervisor` verifies bundled `node.exe` exists before spawn and validates `auth.hello` `daemonVersion`/`protocolVersion`, while `apps/daemon` fails fast on load if `process.versions.modules !== '127'` (or required native `.node` addons fail to load), surfacing an actionable diagnostic without silent fallback to ambient system Node.
+### Runtime Versioning, SHA-256 Verification, ABI Split & Packaging Gate (`AUD-001`)
+- **Supported Windows Architecture**: **`win32-x64` (`x86_64`)** is the supported Windows baseline (matching `PROJECT_CONTEXT.md` §2; `win32-arm64` is excluded from Phase 1/2 installer targets).
+- **Minimum Supported Development Node.js Range**: **`>=22.18.0 <23.0.0`** (aligned with root `package.json` `engines.node >=22.18.0` and bounded below Node `23` to remain on `NODE_MODULE_VERSION 127`; never described as an exact patch pin).
+- **CI Node.js Version Policy**: CI targets Node `22.x` LTS within `>=22.18.0 <23.0.0` on `windows-latest` (`win32-x64`); exact CI runner version is configured in `.github/workflows/*.yml` when CI automation is added.
+- **Exact Production Bundled Binary & SHA-256 Gate (`Phase 2 / Phase 8`)**: Production desktop builds (`apps/desktop`) MUST lock an **exact `22.y.z` patch release** (not a semver range) of official `win32-x64` `node.exe` in a desktop packaging manifest (`resources/bin/node.exe` via `extraResources`) and verify its **SHA-256 checksum** against `nodejs.org/dist/v22.y.z/SHASUMS256.txt` (plus Windows Authenticode signature verification on release builds). Because Phase 1 builds only the headless daemon/persistence/security workspace (`apps/desktop` and `electron-builder` packaging belong to Phase 2 and Phase 8), locking the exact `22.y.z` production binary patch is a **mandatory Phase 2 / Phase 8 packaging gate**, NOT an artificial Phase 1 blocker.
+- **Native Module ABI Compatibility**:
+  - **NAN / V8 C++ ABI (`NODE_MODULE_VERSION 127`)**: `better-sqlite3` and `node-pty` compile against `NODE_MODULE_VERSION 127` (`Node 22.x`). `apps/daemon` checks `process.versions.modules === '127'` on startup and fails fast with actionable diagnostics rather than loading incompatible prebuilds.
+  - **Node-API (`N-API v9+`)**: `@parcel/watcher` and Forge's Win32 N-API helper (providing `CreateNamedPipeW` DACLs + Win32 Job Objects) target `N-API` via MSVC / prebuilt `win32-x64` binaries for patch stability across `22.y.z` updates.
+- **Packaging Unpack & Supervisor Validation**: All `.node` binaries, `@vscode/ripgrep` (`rg.exe`), `web-tree-sitter/*.wasm`, and daemon assets reside outside `app.asar` (`asarUnpack`). In Phase 2/8 packaged runs, `DaemonSupervisor` verifies the bundled `node.exe` binary exists and matches expected version/hash before spawning, without falling back to ambient `PATH` `node` or `ELECTRON_RUN_AS_NODE=1`.
 
 ---
 
@@ -47,7 +51,7 @@ This document evaluates technical alternatives for each subsystem, documents con
 ### 2.3 Backend Core Daemon (`forge-daemon`)
 | Layer | Selected Technology | Rationale |
 | :--- | :--- | :--- |
-| **Runtime** | **Node.js `v22.18+` (TypeScript, ESM, `tsx` in dev, `tsup`/bundled JS in prod)** | First-class async streaming, official Anthropic/OpenAI/Gemini SDKs, MCP TS SDK, Playwright, and zero ABI conflict with Electron renderer. |
+| **Runtime** | **Node.js `>=22.18.0 <23.0.0` (TypeScript, ESM, `tsx` in dev, `tsup`/bundled JS in prod; exact `22.y.z` binary in Phase 2/8)** | First-class async streaming, official Anthropic/OpenAI/Gemini SDKs, MCP TS SDK, Playwright, and zero ABI conflict with Electron renderer. |
 | **Daemon ↔ Main IPC** | **JSON-RPC 2.0 over Named Pipe (`\\.\pipe\forge-ide-*`) / Unix Domain Socket** | Avoids opening unauthenticated `localhost` TCP ports; OS user DACL enforcement; supports bidirectional notifications & streaming cancellation. |
 | **Validation** | **Zod v3/v4** | Single source of truth for runtime validation, TypeScript static types, and JSON Schema generation for LLM tool declarations! |
 
@@ -88,7 +92,7 @@ This document evaluates technical alternatives for each subsystem, documents con
 | **Vitest** | Fast TypeScript unit & daemon integration tests (real SQLite + real ConPTY + local HTTP mock model server). |
 | **Playwright (`_electron`)** | End-to-end desktop application tests driving the actual Electron window, Monaco, terminals, and IPC. |
 | **ESLint (flat config) + Prettier + `tsc --noEmit`** | Strict static analysis, circular-dependency rules (`eslint-plugin-import` boundaries), formatting. |
-| **Electron Builder / Electron Forge** | Cross-platform desktop packaging, code-signing hooks, `extraResources` bundled `node.exe` (`v22.x` `win32-x64`), `asarUnpack` native addons (`*.node`, `@vscode/ripgrep`, `web-tree-sitter/*.wasm`), and `forge-daemon` assets. |
+| **Electron Builder / Electron Forge** | Cross-platform desktop packaging, code-signing hooks, `extraResources` exact `22.y.z` `node.exe` (`win32-x64`, SHA-256 verified), `asarUnpack` native addons (`*.node`, `@vscode/ripgrep`, `web-tree-sitter/*.wasm`), and `forge-daemon` assets. |
 
 ---
 
@@ -96,7 +100,7 @@ This document evaluates technical alternatives for each subsystem, documents con
 
 - **Desktop Shell**: Electron (`Main` + `Preload` + `WebContentsView`)
 - **Frontend UI**: React 19, TypeScript, Vite, Tailwind CSS v4, Zustand, `dockview`, Monaco Editor, `@xterm/xterm`, `shiki`, `mermaid`
-- **Local Core Daemon**: Node.js `v22.18+`, TypeScript, Zod, JSON-RPC 2.0 over Named Pipe / UDS
+- **Local Core Daemon**: Node.js `>=22.18.0 <23.0.0` (ABI `127`; exact `22.y.z` SHA-256 verified binary bundled in Phase 2/8), TypeScript, Zod, JSON-RPC 2.0 over Named Pipe / UDS
 - **Storage**: SQLite (`better-sqlite3` WAL + FTS5) + Content-Addressed Disk Blobs (Checkpoints & Artifacts)
 - **Code Intelligence**: `@parcel/watcher`, `@vscode/ripgrep`, `web-tree-sitter`, Hybrid FTS5 + Cosine Vector Ranker
 - **Terminal**: `node-pty` (ConPTY on Windows) + isolated non-interactive `spawn` executor

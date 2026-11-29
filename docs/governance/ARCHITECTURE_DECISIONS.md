@@ -4,15 +4,20 @@ All architectural choices below are binding across **Forge IDE** unless supersed
 
 ---
 
-## ADR-001: Out-of-Process Bundled Node.js `v22` Core Daemon (`forge-daemon`) vs Embedded Electron Main Logic
+## ADR-001: Out-of-Process Node.js `v22` Core Daemon (`forge-daemon`) vs Embedded Electron Main Logic
 - **Status**: Accepted *(Clarified in Wave 1 per `AUD-001`)*
 - **Context**: Running AI agent loops, SQLite indexing, AST chunking, file watchers, and PTY sessions directly inside the Electron Main process risks blocking UI IPC events, ties native C++ addon ABIs to Electron's Node version, and prevents running headless backend tests without Electron. Packaged desktop builds must also run cleanly on clean user machines without assuming a preinstalled system `node` CLI.
-- **Decision**: Isolate all core IDE backend logic inside a dedicated Node.js `v22.18+` (`v22.x` LTS, V8 `NODE_MODULE_VERSION 127`) child process (`apps/daemon`), leaving Electron Main strictly responsible for OS windows, `safeStorage` secret vault (`%APPDATA%/ForgeIDE/state/vault.json`, never inside daemon SQLite), `WebContentsView` browser panes, and IPC bridging. In production packaged builds (`electron-builder`), `apps/desktop` bundles a pinned signed official Node.js `v22.x` runtime via `extraResources` (`resources/bin/node.exe` on Windows `x64`; `resources/bin/node` on macOS/Linux) with `asarUnpack` rules for native `.node` addons, `@vscode/ripgrep`, `web-tree-sitter` `.wasm` assets, and daemon artifacts—never spawning `process.execPath` with `ELECTRON_RUN_AS_NODE=1`.
+- **Decision**: Isolate all core IDE backend logic inside a dedicated Node.js `v22` LTS subprocess (`apps/daemon`, targeting V8 `NODE_MODULE_VERSION 127`), leaving Electron Main strictly responsible for OS windows, `safeStorage` secret vault (`%APPDATA%/ForgeIDE/state/vault.json`, never inside daemon SQLite), `WebContentsView` browser panes, and IPC bridging. Runtime policy separates five concerns explicitly:
+  1. **Minimum Supported Development Range**: `>=22.18.0 <23.0.0` (matching root `package.json` `engines.node` lower bound, bounded below Node `23` to preserve ABI `127`; never conflated with an exact patch pin).
+  2. **CI Node.js Version Policy**: Node `22.x` LTS (`>=22.18.0 <23.0.0`) on `windows-latest` (`win32-x64`), with exact runner version declared in `.github/workflows/*.yml` when CI workflows are added.
+  3. **Exact Production Bundled Binary Version (`apps/desktop`)**: When bundling Electron desktop artifacts (`Phase 2` `DaemonSupervisor` packaging verification and `Phase 8` installer release), `apps/desktop` bundles an **exact `22.y.z` patch release** of official `win32-x64` `node.exe` via `electron-builder` `extraResources` (`resources/bin/node.exe` on Windows `x64`; `resources/bin/node` on macOS/Linux) with `asarUnpack` rules for native `.node` addons, `@vscode/ripgrep`, and `web-tree-sitter` `.wasm` assets—never spawning `process.execPath` with `ELECTRON_RUN_AS_NODE=1`. Selecting and locking that exact `22.y.z` patch is a **mandatory Phase 2 / Phase 8 desktop-packaging gate**, NOT a blocker for Phase 1 headless daemon development.
+  4. **SHA-256 Checksum & Signature Verification**: Production acquisition/packaging scripts must verify the bundled `node.exe` against the official `nodejs.org/dist/v22.y.z/SHASUMS256.txt` SHA-256 digest (plus Authenticode signature check in release builds), failing build/launch on mismatch.
+  5. **Native Module ABI Compatibility**: NAN/V8 C++ addons (`better-sqlite3`, `node-pty`) target **`NODE_MODULE_VERSION 127`** (enforced at daemon startup via `process.versions.modules === '127'`), while Node-API addons (`@parcel/watcher`, Win32 N-API helper) target **`N-API v9+`** without `@electron/rebuild`.
 - **Consequences**:
   - (+) Renderer reloads or UI crashes do not kill running agent tasks or dev servers.
-  - (+) NAN/V8 native addons (`better-sqlite3`, `node-pty` targeting `NODE_MODULE_VERSION 127`) and Node-API addons (`@parcel/watcher` and the Win32 N-API helper targeting N-API v9+) build once against standard Node `v22.x` ABI without `@electron/rebuild`.
-  - (+) Full daemon & agent runtime testable headlessly in CI via Vitest under the exact same Node `v22.x` ABI.
-  - (-) Packaged desktop installer includes the pinned Node.js `v22.x` runtime binary and must validate its path/version at daemon startup.
+  - (+) NAN/V8 addons build once for ABI `127` and Node-API addons remain patch-resilient within `>=22.18.0 <23.0.0`.
+  - (+) Headless Phase 1 persistence/daemon work proceeds immediately without artificial production binary bundling, while Phase 2/8 packaging enforces exact patch + SHA-256 verification.
+  - (-) Packaged desktop installer includes the verified exact `22.y.z` Node.js runtime binary and must validate its integrity/version at `DaemonSupervisor` launch.
 
 ## ADR-002: Electron Desktop Shell vs Tauri v2
 - **Status**: Accepted
@@ -84,8 +89,8 @@ All architectural choices below are binding across **Forge IDE** unless supersed
   2. `CommandExec` (`child_process.spawn` with mandatory `shell: false` direct `executable + argv[]` for allowlisted verification commands and internal Git/tool spawns, falling back to explicit shell invocation only under approval) for deterministic single-shot agent tool execution.
   On Windows (`win32-x64`), `ProcessTreeReaper` attaches daemon-spawned `CommandExec` and agent `PtySession` processes to dedicated **Win32 Job Objects** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, without breakaway flags) via the Win32 N-API helper (with `taskkill /PID <pid> /T /F` fallback; never `wmic.exe`). Job Objects guarantee process-tree tracking/termination—they are explicitly **not** an OS security sandbox.
 - **Consequences**:
-  - (+) Eliminates fragile prompt-scraping bugs, prevents command-string shell injection on direct `argv[]` runs, and prevents leaked grandchild dev servers after timeout/cancellation/daemon crash.
-  - (-) Two execution paths share one `CommandPolicyEngine`, Windows normalization pre-check, and `AuditLogger` to avoid policy drift; OS privilege/ACL sandboxing remains governed by user OS permissions + pre-execution `ApprovalGate`.
+  - (+) Eliminates fragile prompt-scraping bugs, prevents command-string shell injection on direct `argv[]` runs (with zero shell normalization mutating `args[]`), and prevents leaked grandchild dev servers after timeout/cancellation/daemon crash.
+  - (-) Three mutually isolated policy paths inside `CommandPolicyEngine` (Direct `{ executable, args[], cwd }`, `cmd.exe`, and `powershell.exe`/`pwsh.exe`) share `AuditLogger` while avoiding cross-shell normalization leaks; OS privilege/ACL sandboxing remains governed by user OS permissions + pre-execution `ApprovalGate`.
 
 ## ADR-010: Bundled `@vscode/ripgrep` & `web-tree-sitter` WASM vs Host CLI Dependencies
 - **Status**: Accepted
