@@ -1,0 +1,296 @@
+import { openSqliteDatabase, runMigrations, WORKSPACE_MIGRATIONS } from '@forge/core-persistence';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  AuditLogger,
+  PathGuard,
+  ProjectScriptTrustGuard,
+  ProtectedManifestGuard,
+  SecretRedactor,
+} from '../src/index.js';
+
+describe('core-security: PathGuard', () => {
+  const tempDir = path.join(os.tmpdir(), `forge-pathguard-test-${String(Date.now())}`);
+
+  beforeEach(() => {
+    fs.mkdirSync(tempDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  it('authorizes valid paths inside workspace and detects relative path', () => {
+    const res = PathGuard.resolveAndAuthorize(tempDir, 'src/index.ts');
+    expect(res.authorized).toBe(true);
+    expect(res.relativePath).toBe('src/index.ts');
+    expect(res.isSensitive).toBe(false);
+    expect(res.isProtectedManifest).toBe(false);
+  });
+
+  it('rejects directory traversal escaping workspace root', () => {
+    const res = PathGuard.resolveAndAuthorize(tempDir, '../../outside.txt');
+    expect(res.authorized).toBe(false);
+    expect(res.reason).toContain('escapes workspace root');
+  });
+
+  it('rejects null bytes and UNC paths', () => {
+    const resNull = PathGuard.resolveAndAuthorize(tempDir, 'file\0.txt');
+    expect(resNull.authorized).toBe(false);
+    expect(resNull.reason).toContain('null bytes');
+
+    const resUnc = PathGuard.resolveAndAuthorize(tempDir, '\\\\server\\share\\file.txt');
+    expect(resUnc.authorized).toBe(false);
+    expect(resUnc.reason).toContain('UNC network paths');
+  });
+
+  it('rejects Windows reserved device names', () => {
+    const res = PathGuard.resolveAndAuthorize(tempDir, 'subdir/CON.txt');
+    expect(res.authorized).toBe(false);
+    expect(res.reason).toContain('reserved device name');
+  });
+
+  it('identifies sensitive dotfiles and credentials', () => {
+    expect(PathGuard.isSensitivePath('.env')).toBe(true);
+    expect(PathGuard.isSensitivePath('.env.production')).toBe(true);
+    expect(PathGuard.isSensitivePath('certs/server.key')).toBe(true);
+    expect(PathGuard.isSensitivePath('.ssh/id_rsa')).toBe(true);
+    expect(PathGuard.isSensitivePath('.git/config')).toBe(true);
+    expect(PathGuard.isSensitivePath('src/main.ts')).toBe(false);
+  });
+
+  it('identifies protected build manifests, configs, and executable scripts', () => {
+    expect(PathGuard.isProtectedManifestPath('package.json')).toBe(true);
+    expect(PathGuard.isProtectedManifestPath('pnpm-lock.yaml')).toBe(true);
+    expect(PathGuard.isProtectedManifestPath('tsconfig.base.json')).toBe(true);
+    expect(PathGuard.isProtectedManifestPath('vite.config.ts')).toBe(true);
+    expect(PathGuard.isProtectedManifestPath('.github/workflows/ci.yml')).toBe(true);
+    expect(PathGuard.isProtectedManifestPath('scripts/deploy.sh')).toBe(true);
+    expect(PathGuard.isProtectedManifestPath('scripts/run.ps1')).toBe(true);
+    expect(PathGuard.isProtectedManifestPath('src/components/App.tsx')).toBe(false);
+  });
+});
+
+describe('core-security: SecretRedactor', () => {
+  it('redacts known exact secrets and auth headers', () => {
+    const redactor = new SecretRedactor(['my-super-secret-password-123']);
+    const input =
+      'Connect with my-super-secret-password-123 and Authorization: Bearer abcdef1234567890';
+    const output = redactor.redact(input);
+
+    expect(output).not.toContain('my-super-secret-password-123');
+    expect(output).toContain('[REDACTED:KNOWN_SECRET]');
+    expect(output).toContain('Authorization: Bearer [REDACTED:TOKEN]');
+  });
+
+  it('redacts known model provider API keys by prefix', () => {
+    const redactor = new SecretRedactor();
+    const text =
+      'Anthropic key: sk-ant-api03-abcdef1234567890abcdef1234567890 and OpenAI key: sk-proj-1234567890abcdef1234567890abcdef';
+    const redacted = redactor.redact(text);
+
+    expect(redacted).toContain('[REDACTED:ANTHROPIC_KEY]');
+    expect(redacted).toContain('[REDACTED:OPENAI_KEY]');
+    expect(redacted).not.toContain('sk-ant-');
+    expect(redacted).not.toContain('sk-proj-');
+  });
+});
+
+describe('core-security: ProtectedManifestGuard', () => {
+  const tempDir = path.join(os.tmpdir(), `forge-manifest-test-${String(Date.now())}`);
+
+  beforeEach(() => {
+    fs.mkdirSync(tempDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  it('tracks baseline hashes, detects drift, and allows explicit reconciliation', () => {
+    const db = openSqliteDatabase(':memory:');
+    try {
+      runMigrations(db, WORKSPACE_MIGRATIONS);
+      const guard = new ProtectedManifestGuard(db);
+
+      // Create a protected file
+      const pkgPath = path.join(tempDir, 'package.json');
+      fs.writeFileSync(pkgPath, JSON.stringify({ name: 'test-app', version: '1.0.0' }));
+
+      guard.initializeBaselineForFile(tempDir, 'package.json');
+
+      // Pre-execution check is clean
+      const pre1 = guard.checkPreExecution(tempDir);
+      expect(pre1.clean).toBe(true);
+
+      // Modify the file on disk
+      fs.writeFileSync(pkgPath, JSON.stringify({ name: 'test-app', version: '2.0.0' }));
+
+      // Pre-execution check catches drift
+      const pre2 = guard.checkPreExecution(tempDir);
+      expect(pre2.clean).toBe(false);
+      expect(pre2.driftedFiles).toContain('package.json');
+
+      const drifted = guard.getDriftedBaselines();
+      expect(drifted).toHaveLength(1);
+      expect(drifted[0]?.state).toBe('drift_detected');
+
+      // User accepts baseline
+      guard.acceptBaseline('package.json');
+      const pre3 = guard.checkPreExecution(tempDir);
+      expect(pre3.clean).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('core-security: ProjectScriptTrustGuard (AUD-002)', () => {
+  const tempDir = path.join(os.tmpdir(), `forge-trust-test-${String(Date.now())}`);
+
+  beforeEach(() => {
+    fs.mkdirSync(tempDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  it('enforces default untrusted execution and detects defining file / dependency drift', () => {
+    const db = openSqliteDatabase(':memory:');
+    try {
+      runMigrations(db, WORKSPACE_MIGRATIONS);
+      const trustGuard = new ProjectScriptTrustGuard(db);
+
+      // Create files
+      const pkgPath = path.join(tempDir, 'package.json');
+      fs.writeFileSync(pkgPath, JSON.stringify({ scripts: { test: 'vitest' } }));
+
+      const cfgPath = path.join(tempDir, 'vitest.config.ts');
+      fs.writeFileSync(cfgPath, 'export default {};');
+
+      // 1. Initial evaluation without explicit trust fails
+      const check1 = trustGuard.evaluateTrust(tempDir, 'script:package.json:test');
+      expect(check1.trusted).toBe(false);
+      expect(check1.reason).toBe('untrusted_script');
+
+      // 2. Grant explicit trust
+      const entry = trustGuard.grantTrust({
+        workspaceRoot: tempDir,
+        workspaceId: '12345678-1234-4234-8234-123456789abc',
+        scriptScope: 'script:package.json:test',
+        scriptTarget: 'pnpm test',
+        definingFile: 'package.json',
+        configDependencyPaths: ['vitest.config.ts'],
+        trustedBy: 'user_explicit_dialog',
+      });
+
+      expect(entry.trustState).toBe('trusted');
+      expect(entry.configDependencies).toHaveLength(1);
+
+      // 3. Evaluation is now trusted
+      const check2 = trustGuard.evaluateTrust(tempDir, 'script:package.json:test');
+      expect(check2.trusted).toBe(true);
+
+      // 4. Modify config dependency on disk -> triggers dependency drift invalidation
+      fs.writeFileSync(cfgPath, 'export default { test: { globals: true } };');
+      const check3 = trustGuard.evaluateTrust(tempDir, 'script:package.json:test');
+      expect(check3.trusted).toBe(false);
+      expect(check3.reason).toBe('dependency_drift');
+
+      // Verify DB record transitioned to invalidated_drift
+      const entries = trustGuard.getTrustEntries('script:package.json:test');
+      expect(entries[0]?.trustState).toBe('invalidated_drift');
+      expect(entries[0]?.invalidationReason).toBe('dependency_drift');
+
+      // 5. Revocation test
+      trustGuard.grantTrust({
+        workspaceRoot: tempDir,
+        workspaceId: '12345678-1234-4234-8234-123456789abc',
+        scriptScope: 'script:package.json:build',
+        scriptTarget: 'pnpm build',
+        definingFile: 'package.json',
+        trustedBy: 'user_approval_gate',
+      });
+      trustGuard.revokeTrust('script:package.json:build');
+      const checkRevoked = trustGuard.evaluateTrust(tempDir, 'script:package.json:build');
+      expect(checkRevoked.trusted).toBe(false);
+      expect(checkRevoked.reason).toBe('untrusted_script');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('core-security: AuditLogger (AUD-016)', () => {
+  it('logs security events with nullable runId/approvalId and redacts secrets', () => {
+    const db = openSqliteDatabase(':memory:');
+    try {
+      runMigrations(db, WORKSPACE_MIGRATIONS);
+      const logger = new AuditLogger(db);
+
+      // 1. User action outside run
+      const entry1 = logger.log({
+        actor: 'user',
+        action: 'file.write',
+        target: 'src/config.ts',
+        outcome: 'succeeded',
+        detail: { token: 'Authorization: Bearer mysecrettoken123456' },
+      });
+
+      expect(entry1.runId).toBeNull();
+      expect(entry1.approvalId).toBeNull();
+      expect(entry1.detailJson).toContain('[REDACTED:TOKEN]');
+
+      // 2. Insert valid parent thread, run, and approval for FK integrity
+      const now = Date.now();
+      db.prepare(
+        'INSERT INTO agent_threads (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)',
+      ).run('th-99', 'Audit Thread', now, now);
+      db.prepare(
+        `INSERT INTO agent_runs (id, thread_id, role, status, model_profile_id, prompt_summary, started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run('run-99', 'th-99', 'coordinator', 'executing', 'claude-sonnet', 'Audit test run', now);
+      db.prepare(
+        `INSERT INTO approval_requests (id, run_id, category, title, detail_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run('appr-12', 'run-99', 'command_exec', 'pnpm test', '{}', now);
+
+      // Agent action inside run with approval
+      const entry2 = logger.log({
+        runId: 'run-99',
+        approvalId: 'appr-12',
+        actor: 'agent:run-99',
+        action: 'cmd.exec',
+        target: 'pnpm test with sk-ant-secret1234567890abcdef1234',
+        outcome: 'allowed',
+        detail: { command: 'pnpm test' },
+      });
+
+      expect(entry2.runId).toBe('run-99');
+      expect(entry2.approvalId).toBe('appr-12');
+      expect(entry2.target).toContain('[REDACTED:ANTHROPIC_KEY]');
+
+      // 3. Query filtered by runId
+      const list = logger.list({ runId: 'run-99' });
+      expect(list).toHaveLength(1);
+      expect(list[0]?.id).toBe(entry2.id);
+    } finally {
+      db.close();
+    }
+  });
+});

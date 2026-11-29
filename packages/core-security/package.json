@@ -17,5 +17,8 @@
   "dependencies": {
     "@forge/core-persistence": "workspace:*",
     "@forge/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0"
   }
 }
