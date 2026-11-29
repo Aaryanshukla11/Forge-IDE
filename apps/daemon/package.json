@@ -25,5 +25,8 @@
     "@forge/core-workspace": "workspace:*",
     "@forge/extension-host": "workspace:*",
     "@forge/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0"
   }
 }

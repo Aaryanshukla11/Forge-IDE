@@ -7,3 +7,4 @@ export const TARGET_PROTOCOL_VERSION = PROTOCOL_VERSION;
 export * from './bootstrap.js';
 export * from './auth-handler.js';
 export * from './ipc-server.js';
+export * from './recovery-service.js';
