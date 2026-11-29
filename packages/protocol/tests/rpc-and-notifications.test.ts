@@ -1,12 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AuditEntrySchema,
+  AuditListParamsSchema,
   AuthHelloParamsSchema,
   AuthHelloResultSchema,
   NOTIFICATION_PRIORITY_LANE,
   PHASE_0_1_RPC_CONTRACTS,
+  ProjectScriptTrustEntrySchema,
   ServerPushNotificationSchema,
   SessionSubscribeParamsSchema,
   StdinDaemonBootstrapSchema,
+  TerminalSessionStatusSchema,
+  TerminalSessionSummarySchema,
+  TerminalSessionTerminationStateSchema,
+  WorkspaceGetScriptTrustParamsSchema,
+  WorkspaceGetScriptTrustResultSchema,
+  WorkspaceRelocateParamsSchema,
+  WorkspaceRelocateResultSchema,
+  WorkspaceRevokeScriptTrustParamsSchema,
+  WorkspaceSummarySchema,
   isRendererRpcMethodAllowed,
 } from '../src/index.js';
 
@@ -209,5 +221,149 @@ describe('Auth, subscription, notification, and Phase 0/1 RPC Zod schemas', () =
     expect(isRendererRpcMethodAllowed('vault.secretChanged')).toBe(false);
     expect(isRendererRpcMethodAllowed('internal.gc')).toBe(false);
     expect(isRendererRpcMethodAllowed('')).toBe(false);
+  });
+
+  it('validates Phase 1 synchronized protocol schemas and newly added RPC contracts', () => {
+    const validUuid = '123e4567-e89b-12d3-a456-426614174000';
+    const validSha256 = 'a'.repeat(64);
+
+    // WorkspaceSummary requires UUIDv4 id
+    const validWs = {
+      id: validUuid,
+      name: 'Forge Monorepo',
+      rootPath: 'C:\\projects\\forge',
+      vcsType: 'git' as const,
+      permissionMode: 'standard' as const,
+      lastOpenedAt: Date.now(),
+      createdAt: Date.now(),
+    };
+    expect(WorkspaceSummarySchema.safeParse(validWs).success).toBe(true);
+    expect(WorkspaceSummarySchema.safeParse({ ...validWs, id: 'non-uuid' }).success).toBe(false);
+
+    // WorkspaceRelocate
+    expect(
+      WorkspaceRelocateParamsSchema.safeParse({
+        workspaceId: validUuid,
+        newRootPath: 'D:\\forge-new',
+      }).success,
+    ).toBe(true);
+    expect(
+      WorkspaceRelocateParamsSchema.safeParse({
+        workspaceId: 'not-a-uuid',
+        newRootPath: '',
+      }).success,
+    ).toBe(false);
+    expect(
+      WorkspaceRelocateResultSchema.safeParse({
+        workspace: validWs,
+      }).success,
+    ).toBe(true);
+
+    // AuditEntry with runId and approvalId
+    const validAudit = {
+      id: 1,
+      runId: 'run-123',
+      approvalId: 'appr-456',
+      actor: 'user',
+      action: 'file.write',
+      target: 'src/main.ts',
+      outcome: 'allowed' as const,
+      detailJson: '{}',
+      createdAt: Date.now(),
+    };
+    expect(AuditEntrySchema.safeParse(validAudit).success).toBe(true);
+    // Nullable correlation IDs
+    expect(
+      AuditEntrySchema.safeParse({ ...validAudit, runId: null, approvalId: null }).success,
+    ).toBe(true);
+
+    // AuditListParams with approvalId
+    expect(
+      AuditListParamsSchema.safeParse({
+        workspaceId: validUuid,
+        approvalId: 'appr-1',
+      }).success,
+    ).toBe(true);
+
+    // TerminalSessionSummary: unconfirmed_orphan status & terminationState provenance
+    const validTerminal = {
+      id: 'term-1',
+      owner: 'agent' as const,
+      runId: 'run-1',
+      shell: 'cmd.exe',
+      cwd: 'C:\\repo',
+      status: 'unconfirmed_orphan' as const,
+      terminationState: 'terminated_unattributed' as const,
+      exitCode: null,
+      createdAt: Date.now(),
+      endedAt: Date.now(),
+    };
+    expect(TerminalSessionSummarySchema.safeParse(validTerminal).success).toBe(true);
+    expect(TerminalSessionStatusSchema.safeParse('unconfirmed_orphan').success).toBe(true);
+    expect(TerminalSessionTerminationStateSchema.safeParse('forge_kill_confirmed').success).toBe(
+      true,
+    );
+    expect(TerminalSessionTerminationStateSchema.safeParse('pid_reused_detected').success).toBe(
+      true,
+    );
+    expect(
+      TerminalSessionSummarySchema.safeParse({ ...validTerminal, status: 'invalid_status' })
+        .success,
+    ).toBe(false);
+    expect(
+      TerminalSessionSummarySchema.safeParse({
+        ...validTerminal,
+        terminationState: 'invalid_provenance',
+      }).success,
+    ).toBe(false);
+
+    // ProjectScriptTrustEntry
+    const validTrust = {
+      id: validUuid,
+      workspaceId: validUuid,
+      scriptScope: 'script:package.json:test',
+      scriptTarget: 'pnpm test',
+      definingFile: 'package.json',
+      definingFileSha256: validSha256,
+      configDependencies: [{ path: 'tsconfig.json', sha256: validSha256 }],
+      trustState: 'trusted' as const,
+      trustedBy: 'user_explicit_dialog' as const,
+      approvalId: 'appr-1',
+      createdAt: Date.now(),
+      invalidatedAt: null,
+      invalidationReason: null,
+    };
+    expect(ProjectScriptTrustEntrySchema.safeParse(validTrust).success).toBe(true);
+    expect(
+      ProjectScriptTrustEntrySchema.safeParse({ ...validTrust, trustState: 'invalidated_drift' })
+        .success,
+    ).toBe(true);
+    expect(
+      ProjectScriptTrustEntrySchema.safeParse({ ...validTrust, definingFileSha256: 'short' })
+        .success,
+    ).toBe(false);
+
+    // Script trust RPCs
+    expect(
+      WorkspaceGetScriptTrustParamsSchema.safeParse({
+        workspaceId: validUuid,
+      }).success,
+    ).toBe(true);
+    expect(
+      WorkspaceGetScriptTrustResultSchema.safeParse({
+        trustEntries: [validTrust],
+      }).success,
+    ).toBe(true);
+    expect(
+      WorkspaceRevokeScriptTrustParamsSchema.safeParse({
+        workspaceId: validUuid,
+        scriptScope: 'script:package.json:test',
+      }).success,
+    ).toBe(true);
+
+    // Registered in PHASE_0_1_RPC_CONTRACTS
+    expect(PHASE_0_1_RPC_CONTRACTS['workspace.relocate']).toBeDefined();
+    expect(PHASE_0_1_RPC_CONTRACTS['workspace.getScriptTrust']).toBeDefined();
+    expect(PHASE_0_1_RPC_CONTRACTS['workspace.revokeScriptTrust']).toBeDefined();
   });
 });

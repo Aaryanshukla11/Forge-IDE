@@ -10,7 +10,7 @@ import { CANCEL_REQUEST_METHOD, CancelRequestParamsSchema } from './envelope.js'
 
 export const WorkspaceSummarySchema = z
   .object({
-    id: z.string().min(1),
+    id: z.string().uuid(),
     name: z.string().min(1),
     rootPath: z.string().min(1),
     vcsType: z.enum(['git', 'none']),
@@ -41,6 +41,79 @@ export const WorkspaceCloseParamsSchema = z
   })
   .strict();
 
+export const WorkspaceRelocateParamsSchema = z
+  .object({
+    workspaceId: z.string().uuid(),
+    newRootPath: z.string().min(1),
+  })
+  .strict();
+export type WorkspaceRelocateParams = z.infer<typeof WorkspaceRelocateParamsSchema>;
+
+export const WorkspaceRelocateResultSchema = z
+  .object({
+    workspace: WorkspaceSummarySchema,
+  })
+  .strict();
+export type WorkspaceRelocateResult = z.infer<typeof WorkspaceRelocateResultSchema>;
+
+export const ProjectScriptTrustDependencySchema = z
+  .object({
+    path: z.string().min(1),
+    sha256: z.string().length(64),
+  })
+  .strict();
+export type ProjectScriptTrustDependency = z.infer<typeof ProjectScriptTrustDependencySchema>;
+
+export const ProjectScriptTrustStateSchema = z.enum(['trusted', 'revoked', 'invalidated_drift']);
+export type ProjectScriptTrustState = z.infer<typeof ProjectScriptTrustStateSchema>;
+
+export const ProjectScriptTrustedBySchema = z.enum(['user_explicit_dialog', 'user_approval_gate']);
+export type ProjectScriptTrustedBy = z.infer<typeof ProjectScriptTrustedBySchema>;
+
+export const ProjectScriptTrustEntrySchema = z
+  .object({
+    id: z.string().uuid(),
+    workspaceId: z.string().uuid(),
+    scriptScope: z.string().min(1),
+    scriptTarget: z.string().min(1),
+    definingFile: z.string().min(1),
+    definingFileSha256: z.string().length(64),
+    configDependencies: z.array(ProjectScriptTrustDependencySchema),
+    trustState: ProjectScriptTrustStateSchema,
+    trustedBy: ProjectScriptTrustedBySchema,
+    approvalId: z.string().min(1).nullable(),
+    createdAt: z.number().int().nonnegative(),
+    invalidatedAt: z.number().int().nonnegative().nullable(),
+    invalidationReason: z.string().nullable(),
+  })
+  .strict();
+export type ProjectScriptTrustEntry = z.infer<typeof ProjectScriptTrustEntrySchema>;
+
+export const WorkspaceGetScriptTrustParamsSchema = z
+  .object({
+    workspaceId: z.string().uuid(),
+    scriptScope: z.string().min(1).optional(),
+  })
+  .strict();
+export type WorkspaceGetScriptTrustParams = z.infer<typeof WorkspaceGetScriptTrustParamsSchema>;
+
+export const WorkspaceGetScriptTrustResultSchema = z
+  .object({
+    trustEntries: z.array(ProjectScriptTrustEntrySchema),
+  })
+  .strict();
+export type WorkspaceGetScriptTrustResult = z.infer<typeof WorkspaceGetScriptTrustResultSchema>;
+
+export const WorkspaceRevokeScriptTrustParamsSchema = z
+  .object({
+    workspaceId: z.string().uuid(),
+    scriptScope: z.string().min(1),
+  })
+  .strict();
+export type WorkspaceRevokeScriptTrustParams = z.infer<
+  typeof WorkspaceRevokeScriptTrustParamsSchema
+>;
+
 export const OkResultSchema = z.object({ ok: z.literal(true) }).strict();
 
 export const WorkspaceListRecentParamsSchema = z.object({}).strict();
@@ -53,6 +126,8 @@ export const WorkspaceListRecentResultSchema = z
 export const AuditEntrySchema = z
   .object({
     id: z.number().int().positive(),
+    runId: z.string().min(1).nullable(),
+    approvalId: z.string().min(1).nullable(),
     actor: z.string().min(1),
     action: z.string().min(1),
     target: z.string(),
@@ -67,6 +142,7 @@ export const AuditListParamsSchema = z
   .object({
     workspaceId: z.string().min(1),
     runId: z.string().min(1).optional(),
+    approvalId: z.string().min(1).optional(),
     action: z.string().min(1).optional(),
     limit: z.number().int().positive().max(500).optional(),
     cursor: z.string().min(1).optional(),
@@ -80,6 +156,23 @@ export const AuditListResultSchema = z
   })
   .strict();
 
+export const TerminalSessionStatusSchema = z.enum([
+  'active',
+  'exited',
+  'killed',
+  'unconfirmed_orphan',
+]);
+export type TerminalSessionStatus = z.infer<typeof TerminalSessionStatusSchema>;
+
+export const TerminalSessionTerminationStateSchema = z.enum([
+  'not_applicable',
+  'forge_kill_confirmed',
+  'terminated_unattributed',
+  'unconfirmed_orphan',
+  'pid_reused_detected',
+]);
+export type TerminalSessionTerminationState = z.infer<typeof TerminalSessionTerminationStateSchema>;
+
 export const TerminalSessionSummarySchema = z
   .object({
     id: z.string().min(1),
@@ -87,7 +180,8 @@ export const TerminalSessionSummarySchema = z
     runId: z.string().min(1).nullable(),
     shell: z.string().min(1),
     cwd: z.string().min(1),
-    status: z.enum(['active', 'exited', 'killed']),
+    status: TerminalSessionStatusSchema,
+    terminationState: TerminalSessionTerminationStateSchema,
     exitCode: z.number().int().nullable(),
     createdAt: z.number().int().nonnegative(),
     endedAt: z.number().int().nonnegative().nullable(),
@@ -192,6 +286,27 @@ export const PHASE_0_1_RPC_CONTRACTS = {
     params: WorkspaceCloseParamsSchema,
     result: OkResultSchema,
   },
+  'workspace.relocate': {
+    direction: 'c2d' as const,
+    kind: 'request' as const,
+    lane: 'P1' as IpcPriorityLane,
+    params: WorkspaceRelocateParamsSchema,
+    result: WorkspaceRelocateResultSchema,
+  },
+  'workspace.getScriptTrust': {
+    direction: 'c2d' as const,
+    kind: 'request' as const,
+    lane: 'P1' as IpcPriorityLane,
+    params: WorkspaceGetScriptTrustParamsSchema,
+    result: WorkspaceGetScriptTrustResultSchema,
+  },
+  'workspace.revokeScriptTrust': {
+    direction: 'c2d' as const,
+    kind: 'request' as const,
+    lane: 'P1' as IpcPriorityLane,
+    params: WorkspaceRevokeScriptTrustParamsSchema,
+    result: OkResultSchema,
+  },
   'workspace.listRecent': {
     direction: 'c2d' as const,
     kind: 'request' as const,
@@ -258,6 +373,9 @@ export const PHASE_STAGED_RPC_CATALOG = {
     'session.subscribe',
     'workspace.open',
     'workspace.close',
+    'workspace.relocate',
+    'workspace.getScriptTrust',
+    'workspace.revokeScriptTrust',
     'workspace.listRecent',
     'audit.list',
     'terminal.list',
