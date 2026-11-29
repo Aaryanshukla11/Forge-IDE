@@ -10,7 +10,7 @@ import { CANCEL_REQUEST_METHOD, CancelRequestParamsSchema } from './envelope.js'
 
 export const WorkspaceSummarySchema = z
   .object({
-    id: z.string().uuid(),
+    id: z.uuid(),
     name: z.string().min(1),
     rootPath: z.string().min(1),
     vcsType: z.enum(['git', 'none']),
@@ -43,7 +43,7 @@ export const WorkspaceCloseParamsSchema = z
 
 export const WorkspaceRelocateParamsSchema = z
   .object({
-    workspaceId: z.string().uuid(),
+    workspaceId: z.uuid(),
     newRootPath: z.string().min(1),
   })
   .strict();
@@ -72,8 +72,8 @@ export type ProjectScriptTrustedBy = z.infer<typeof ProjectScriptTrustedBySchema
 
 export const ProjectScriptTrustEntrySchema = z
   .object({
-    id: z.string().uuid(),
-    workspaceId: z.string().uuid(),
+    id: z.uuid(),
+    workspaceId: z.uuid(),
     scriptScope: z.string().min(1),
     scriptTarget: z.string().min(1),
     definingFile: z.string().min(1),
@@ -91,7 +91,7 @@ export type ProjectScriptTrustEntry = z.infer<typeof ProjectScriptTrustEntrySche
 
 export const WorkspaceGetScriptTrustParamsSchema = z
   .object({
-    workspaceId: z.string().uuid(),
+    workspaceId: z.uuid(),
     scriptScope: z.string().min(1).optional(),
   })
   .strict();
@@ -106,7 +106,7 @@ export type WorkspaceGetScriptTrustResult = z.infer<typeof WorkspaceGetScriptTru
 
 export const WorkspaceRevokeScriptTrustParamsSchema = z
   .object({
-    workspaceId: z.string().uuid(),
+    workspaceId: z.uuid(),
     scriptScope: z.string().min(1),
   })
   .strict();
