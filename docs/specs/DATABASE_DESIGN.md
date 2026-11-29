@@ -235,7 +235,7 @@ CREATE TABLE IF NOT EXISTS daemon_recovery_runs (
     'thread_repair_pending', -- Stage 3: SQLite immediate tx appending synthetic interrupted tool_result blocks
     'completed'              -- Recovery finished; safe for workspace.open & user-initiated run resume
   )),
-  os_cleanup_summary_json TEXT NOT NULL DEFAULT '{}', -- Recorded per-target verdict ('confirmed_dead' | 'unconfirmed_orphan' | 'not_applicable')
+  os_cleanup_summary_json TEXT NOT NULL DEFAULT '{}', -- Recorded per-target verdict ('forge_kill_confirmed' | 'terminated_unattributed' | 'unconfirmed_orphan' | 'pid_reused_detected' | 'not_applicable')
   started_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   completed_at INTEGER
@@ -251,7 +251,7 @@ CREATE TABLE IF NOT EXISTS tool_invocations (
   idempotency_class TEXT NOT NULL DEFAULT 'non_idempotent' CHECK (idempotency_class IN ('idempotent','non_idempotent')), -- AUD-005: only explicitly established idempotent ops may auto-retry
   status TEXT NOT NULL CHECK (status IN ('pending_approval','running','succeeded','failed','denied','cancelled','interrupted')), -- 'interrupted' (daemon crash) distinct from explicit 'cancelled'
   side_effect_uncertainty TEXT NOT NULL DEFAULT 'none' CHECK (side_effect_uncertainty IN ('none','indeterminate','confirmed_clean','confirmed_mutated')), -- AUD-005 persisted external uncertainty
-  termination_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (termination_state IN ('not_applicable','confirmed_dead','unconfirmed_orphan')), -- AUD-005 OS process kill confirmation
+  termination_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (termination_state IN ('not_applicable','forge_kill_confirmed','terminated_unattributed','unconfirmed_orphan','pid_reused_detected')), -- AUD-005 OS process termination provenance
   recovered_by_recovery_id TEXT REFERENCES daemon_recovery_runs(id) ON DELETE SET NULL,
   result_summary TEXT,
   offloaded_artifact_id TEXT,
@@ -341,7 +341,7 @@ CREATE TABLE IF NOT EXISTS terminal_sessions (
   pid INTEGER,
   process_start_time_ms INTEGER,
   status TEXT NOT NULL CHECK (status IN ('active','exited','killed','unconfirmed_orphan')), -- AUD-005: unconfirmed_orphan distinct from confirmed killed
-  termination_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (termination_state IN ('not_applicable','confirmed_dead','unconfirmed_orphan')), -- AUD-005: explicit unconfirmed orphan tracking when OS cleanup cannot be verified
+  termination_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (termination_state IN ('not_applicable','forge_kill_confirmed','terminated_unattributed','unconfirmed_orphan','pid_reused_detected')), -- AUD-005: explicit OS process termination provenance
   exit_code INTEGER,
   created_at INTEGER NOT NULL,
   ended_at INTEGER               -- Daemon-side control record end timestamp (bounds daemon session handle; does NOT certify OS process exited when termination_state='unconfirmed_orphan')
@@ -356,7 +356,7 @@ CREATE TABLE IF NOT EXISTS command_executions (
   policy_decision TEXT NOT NULL,
   pid INTEGER,
   process_start_time_ms INTEGER,
-  termination_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (termination_state IN ('not_applicable','confirmed_dead','unconfirmed_orphan')),
+  termination_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (termination_state IN ('not_applicable','forge_kill_confirmed','terminated_unattributed','unconfirmed_orphan','pid_reused_detected')),
   exit_code INTEGER,
   timed_out INTEGER NOT NULL DEFAULT 0,
   duration_ms INTEGER,
@@ -394,11 +394,29 @@ CREATE TABLE IF NOT EXISTS protected_manifest_baselines (
   relative_path TEXT PRIMARY KEY,
   baseline_sha256 TEXT,          -- Last user-verified or approved SHA-256 (NULL if newly created unapproved file)
   observed_sha256 TEXT,          -- Latest SHA-256 seen on disk (NULL if deleted)
-  state TEXT NOT NULL DEFAULT 'clean' CHECK (state IN ('clean','drift_detected','pending_reconciliation')), -- AUD-002 persistent reconciliation state
+  state TEXT NOT NULL DEFAULT 'clean' CHECK (state IN ('clean','drift_detected','pending_reconciliation')), -- AUD-002 persistent reconciliation state (file-integrity ONLY; does NOT grant execution trust)
   detected_by TEXT CHECK (detected_by IS NULL OR detected_by IN ('pre_exec_hash','post_exec_hash','watcher','user_save','approved_tool')),
   last_run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
   updated_at INTEGER NOT NULL
 );
+
+-- AUD-002: Persistent execution trust for repository-controlled scripts (separated from file-integrity baselines)
+CREATE TABLE IF NOT EXISTS project_script_trust (
+  id TEXT PRIMARY KEY,                           -- UUIDv4
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  script_scope TEXT NOT NULL,                     -- Granular scope: 'script:package.json:test', 'script:package.json:build', 'file:scripts/verify.sh', 'workspace_all_scripts'
+  script_target TEXT NOT NULL,                    -- Normalized invocation: 'pnpm test', 'npm run build', etc.
+  defining_file TEXT NOT NULL,                    -- Relative path: 'package.json', 'Makefile', etc.
+  defining_file_sha256 TEXT NOT NULL,             -- SHA-256 of defining file at time of trust grant
+  config_dependencies_json TEXT NOT NULL DEFAULT '[]', -- JSON array of [{path: string, sha256: string}] for files materially affecting execution
+  trust_state TEXT NOT NULL DEFAULT 'trusted' CHECK (trust_state IN ('trusted','revoked','invalidated_drift')),
+  trusted_by TEXT NOT NULL CHECK (trusted_by IN ('user_explicit_dialog','user_approval_gate')),
+  approval_id TEXT REFERENCES approval_requests(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  invalidated_at INTEGER,
+  invalidation_reason TEXT                        -- 'defining_file_drift', 'dependency_drift', 'user_revoked'
+);
+CREATE INDEX IF NOT EXISTS idx_script_trust_ws ON project_script_trust(workspace_id, script_scope, trust_state);
 ```
 
 ### 3.5 Codebase Index, Symbols, FTS5 & Vector Embeddings
@@ -498,35 +516,39 @@ CREATE TABLE IF NOT EXISTS chunk_embeddings (
      - **Stage 1 (`'os_probe_pending'` — External Process Verification & Cleanup Outside SQLite Lock)**:
        - Query open `terminal_sessions` (`status = 'active'`), open `command_executions` (`ended_at IS NULL`), and `browser_sessions` (`status = 'active'`).
        - Outside any SQLite transaction, verify each persisted OS target (`pid`, `process_start_time_ms`) and terminate any lingering descendant process that survived Job Object closure (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), closing stale browser contexts.
-       - Classify every OS target explicitly:
-         - `'confirmed_dead'` *(Win32 Job Object closed/absent, `ESRCH`, or matching `pid` verified exited after termination)*
-         - `'unconfirmed_orphan'` *(process still running after terminate timeout, `EPERM`, missing PID identity, or PID reuse mismatch — daemon MUST NOT claim clean termination)*
-         - `'not_applicable'` *(no child OS process associated with tool/session)*
-       - Commit Stage 1 progress in SQLite: `UPDATE daemon_recovery_runs SET os_cleanup_summary_json = ?, stage = 'db_reconcile_pending', updated_at = ? WHERE id = ?;`
-       - *Crash safety*: A crash anywhere in Stage 1 leaves `stage = 'os_probe_pending'`; the next boot re-runs Stage 1 OS probes cleanly without mutating DB history prematurely.
-     - **Stage 2 (`'db_reconcile_pending'` — Single Immediate SQLite Reconciliation Tx, Zero OS Calls Inside)**:
-       - Execute inside one `BEGIN IMMEDIATE` SQLite transaction (`WHERE stage = 'db_reconcile_pending'`):
-         1. Transition stale `agent_runs` (`status IN ('planning','executing','verifying')`) → `status = 'paused'`, `previous_status = status`, `error_code = 'DAEMON_RESTARTED'`, `error_message = 'Interrupted by unexpected daemon restart'` (`awaiting_approval` and `waiting_on_human` remain untouched).
-         2. Transition stale `tool_invocations` (`status = 'running'`) → `status = 'interrupted'` (**never** `'cancelled'` or `'succeeded'`), persisting `side_effect_uncertainty = CASE WHEN idempotency_class = 'idempotent' THEN 'none' ELSE 'indeterminate' END`, `termination_state = <Stage 1 verdict>`, `recovered_by_recovery_id = recoveryId`, `completed_at = recoveryTime`, and `error_text` noting indeterminate external state (plus explicit unconfirmed-termination notice when `termination_state = 'unconfirmed_orphan'`).
-         3. Reconcile open OS sessions using Stage 1 verdicts: update `terminal_sessions` (`status = CASE WHEN <Stage 1 verdict> = 'confirmed_dead' THEN 'killed' ELSE 'unconfirmed_orphan' END`, `termination_state = <Stage 1 verdict>`, `ended_at = recoveryTime`), open `command_executions` (`ended_at IS NULL` → `termination_state = <Stage 1 verdict>`, `ended_at = recoveryTime`), and `browser_sessions` (`status = 'active'` → `'closed'`, `closed_at = recoveryTime`). Processes classified as `unconfirmed_orphan` are **NEVER** marked `status = 'killed'`.
-         4. Record durable system audit event in `audit_logs` (`actor = 'system'`, `action = 'daemon.crash_recovery'`, `outcome = CASE WHEN anyUnconfirmedOrphan THEN 'failed' ELSE 'succeeded' END`, `detail_json` containing `{ unconfirmedOrphans: [...] }`) surfacing `'unconfirmed_orphan'` PID warnings clearly in the UI.
-         5. Advance stage: `UPDATE daemon_recovery_runs SET stage = 'thread_repair_pending', updated_at = ? WHERE id = ?;`
-       - *Crash safety*: Failure before commit rolls back Stage 2 atomically; failure after commit resumes cleanly at Stage 3 without duplicating Stage 2 updates.
-     - **Stage 3 (`'thread_repair_pending'` — Idempotent Synthetic `tool_result` Repair Tx)**:
-       - Execute inside one `BEGIN IMMEDIATE` SQLite transaction (`WHERE stage = 'thread_repair_pending'`):
-         1. Scan uncompacted `messages` (`is_compacted = 0`) per thread for every `assistant` `tool_use` `callId` lacking a later matching `tool_result` block in that thread (checking existing `tool_result` blocks guarantees idempotency across repeated runs).
-         2. Append sequential `role = 'tool'` messages (`seq = MAX(seq) + 1`, guarded by `UNIQUE(thread_id, seq)`) containing synthetic `tool_result` blocks with **`isError: true`** and explicit text: `"[INTERRUPTED] Execution stopped by unexpected daemon restart; external side effects are indeterminate and completion/success is NOT confirmed."` (appending `" WARNING: Child process termination could not be confirmed; inspect running OS processes before retrying."` when `termination_state = 'unconfirmed_orphan'`). Synthetic `tool_result` blocks **never** imply success.
-         3. Advance stage: `UPDATE daemon_recovery_runs SET stage = 'completed', updated_at = ?, completed_at = ? WHERE id = ?;`
-       - *Crash safety*: Repeated crashes mid-Stage 3 either roll back the uncommitted message insert or skip already-paired `callId`s on retry, converging deterministically to `'completed'`.
+       - Classify every OS target explicitly into deterministic provenance categories:
+          - `'forge_kill_confirmed'` *(Target was alive with matching `(pid, process_start_time_ms)`, Forge executed explicit termination via Win32 Job Object / `TerminateProcess`, and verified target exited via `WaitForSingleObject`)*
+          - `'terminated_unattributed'` *(Target was confirmed absent upon probe, but Forge did not execute/confirm an active kill operation; termination provenance is unattributed—e.g. natural exit, OS reboot, or external Task Manager kill)*
+          - `'pid_reused_detected'` *(Target PID is active in OS, but `GetProcessTimes` creation time differs from recorded `process_start_time_ms`; original process exited unattributed, and the new process is left untouched)*
+          - `'unconfirmed_orphan'` *(Target was alive and Forge attempted kill but exit could not be verified within timeout, or probe failed with `EPERM` / access denied / probe unavailable; daemon MUST NOT claim clean termination)*
+          - `'not_applicable'` *(No child OS process associated with tool/session)*
+        - Commit Stage 1 progress in SQLite: `UPDATE daemon_recovery_runs SET os_cleanup_summary_json = ?, stage = 'db_reconcile_pending', updated_at = ? WHERE id = ?;`
+        - *Crash safety*: A crash anywhere in Stage 1 leaves `stage = 'os_probe_pending'`; the next boot re-runs Stage 1 OS probes cleanly without mutating DB history prematurely.
+      - **Stage 2 (`'db_reconcile_pending'` — Single Immediate SQLite Reconciliation Tx, Zero OS Calls Inside)**:
+        - Execute inside one `BEGIN IMMEDIATE` SQLite transaction (`WHERE stage = 'db_reconcile_pending'`):
+          1. Transition stale `agent_runs` (`status IN ('planning','executing','verifying')`) → `status = 'paused'`, `previous_status = status`, `error_code = 'DAEMON_RESTARTED'`, `error_message = 'Interrupted by unexpected daemon restart'` (`awaiting_approval` and `waiting_on_human` remain untouched).
+          2. Transition stale `tool_invocations` (`status = 'running'`) → `status = 'interrupted'` (**never** `'cancelled'` or `'succeeded'`), persisting `side_effect_uncertainty = CASE WHEN idempotency_class = 'idempotent' THEN 'none' ELSE 'indeterminate' END`, `termination_state = <Stage 1 verdict>`, `recovered_by_recovery_id = recoveryId`, `completed_at = recoveryTime`, and `error_text` noting indeterminate external state (plus explicit unconfirmed-termination notice when `termination_state = 'unconfirmed_orphan'`).
+          3. Reconcile open OS sessions using Stage 1 verdicts: update `terminal_sessions` (`status = CASE WHEN <Stage 1 verdict> = 'forge_kill_confirmed' THEN 'killed' WHEN <Stage 1 verdict> = 'unconfirmed_orphan' THEN 'unconfirmed_orphan' ELSE 'exited' END`, `termination_state = <Stage 1 verdict>`, `ended_at = recoveryTime`), open `command_executions` (`ended_at IS NULL` → `termination_state = <Stage 1 verdict>`, `ended_at = recoveryTime`), and `browser_sessions` (`status = 'active'` → `'closed'`, `closed_at = recoveryTime`). Processes absent without confirmed Forge kill are marked `status = 'exited'` and `termination_state = 'terminated_unattributed'` (never `'killed'`). Processes classified as `unconfirmed_orphan` are **NEVER** marked `status = 'killed'`.
+          4. Record durable system audit event in `audit_logs` (`actor = 'system'`, `action = 'daemon.crash_recovery'`, `outcome = CASE WHEN anyUnconfirmedOrphan THEN 'failed' ELSE 'succeeded' END`, `detail_json` containing `{ unconfirmedOrphans: [...] }`) surfacing `'unconfirmed_orphan'` PID warnings clearly in the UI.
+          5. Advance stage: `UPDATE daemon_recovery_runs SET stage = 'thread_repair_pending', updated_at = ? WHERE id = ?;`
+        - *Crash safety*: Failure before commit rolls back Stage 2 atomically; failure after commit resumes cleanly at Stage 3 without duplicating Stage 2 updates.
+      - **Stage 3 (`'thread_repair_pending'` — Idempotent Synthetic `tool_result` Repair Tx)**:
+        - Execute inside one `BEGIN IMMEDIATE` SQLite transaction (`WHERE stage = 'thread_repair_pending'`):
+          1. Scan uncompacted `messages` (`is_compacted = 0`) per thread for every `assistant` `tool_use` `callId` lacking a later matching `tool_result` block in that thread (checking existing `tool_result` blocks guarantees idempotency across repeated runs).
+          2. Append sequential `role = 'tool'` messages (`seq = MAX(seq) + 1`, guarded by `UNIQUE(thread_id, seq)`) containing synthetic `tool_result` blocks with **`isError: true`** and explicit text: `"[INTERRUPTED] Execution stopped by unexpected daemon restart; external side effects are indeterminate and completion/success is NOT confirmed."` (appending `" WARNING: Child process termination could not be confirmed; inspect running OS processes before retrying."` when `termination_state = 'unconfirmed_orphan'`). Synthetic `tool_result` blocks **never** imply success.
+          3. Advance stage: `UPDATE daemon_recovery_runs SET stage = 'completed', updated_at = ?, completed_at = ? WHERE id = ?;`
+        - *Crash safety*: Repeated crashes mid-Stage 3 either roll back the uncommitted message insert or skip already-paired `callId`s on retry, converging deterministically to `'completed'`.
 4. **Daemon-Side Session Closure vs. OS Process Termination & Reconciliation Semantics**:
    - **Control Record Closure vs. OS Exit**: `ended_at` in `terminal_sessions` and `command_executions` strictly records the timestamp when the **daemon-side tracking control record was closed** (streams detached and local handle freed). For normal completions, `ended_at` coincides with observed OS process exit. For crash recovery where the process was classified as `unconfirmed_orphan`, `ended_at` records the moment recovery closed the daemon control record; **`ended_at` does NOT mean or certify that the OS process has exited**.
    - **Status Ambiguity Prohibition**: A process classified as `unconfirmed_orphan` must **never** be represented as confirmed killed. Its `status` is explicitly `'unconfirmed_orphan'` and its `termination_state` is `'unconfirmed_orphan'`.
    - **UI & Audit Representation**:
      - *UI*: The terminal panel renders an amber/red warning banner for every `'unconfirmed_orphan'` session showing PID, command line, and: `"Warning: Process PID <pid> ('<command>') could not be confirmed terminated after daemon restart. The process may still be running in the background. Check Windows Task Manager or run taskkill /PID <pid> /T /F to inspect or terminate."* The session badge explicitly displays `Unconfirmed Orphan` (never `Killed` or `Exited`).
      - *Audit*: `audit_logs` records `action = 'daemon.crash_recovery'` with `outcome = 'failed'` and details `{ unconfirmedOrphans: [{ pid, sessionId, command }] }`.
-   - **Reconciliation Upon Later Probe**:
-     - On subsequent background health checks or workspace re-open, the daemon's `ProcessReconciliationWatchdog` re-probes lingering `(pid, process_start_time_ms)` targets.
-     - If verified dead (PID non-existent, or PID creation timestamp has changed indicating the previous instance exited): `terminal_sessions.status` transitions from `'unconfirmed_orphan'` to `'killed'`, `termination_state` transitions from `'unconfirmed_orphan'` to `'confirmed_dead'`, `command_executions.termination_state` transitions to `'confirmed_dead'`, a system audit log `action = 'daemon.orphan_reconciled'` with `outcome = 'succeeded'` is recorded, and the UI warning banner is cleared.
+   - **Reconciliation Upon Later Probe (Absence Does Not Imply Kill)**:
+     - On subsequent background health checks or workspace re-open, the daemon's `ProcessReconciliationWatchdog` re-probes lingering `(pid, process_start_time_ms)` targets via Win32 `OpenProcess` + `GetProcessTimes`.
+     - **Target absent (`OpenProcess` fails with invalid parameter / process not found)**: The process is confirmed dead, but absence does **not** prove Forge killed it. Therefore, `terminal_sessions.status` transitions from `'unconfirmed_orphan'` to `'exited'` (NEVER to `'killed'`), `termination_state` transitions to `'terminated_unattributed'`, and `command_executions.termination_state` transitions to `'terminated_unattributed'`.
+     - **PID reuse detected (`process_start_time_ms` differs)**: `terminal_sessions.status` transitions to `'exited'`, `termination_state` transitions to `'pid_reused_detected'`, and the new OS process is left untouched.
+     - **Audit Log**: A system audit log `action = 'terminal.orphan_reconciled'` with `outcome = 'succeeded'` is recorded with structured details `{ pid, process_start_time_ms, termination_request: 'reconciliation_probe', observed_result: 'process_absent', provenance: 'terminated_unattributed', timestamp: now }`, and the UI warning banner is cleared.
    - **Repeated Crash Idempotency**:
      - If the daemon crashes repeatedly while sessions remain in `'unconfirmed_orphan'`, Stage 1 re-probes the lingering PIDs cleanly; Stage 2 does not regress or re-kill already-closed sessions, preserving the `'unconfirmed_orphan'` state until verified dead, with zero duplicate messages or corrupted transactions.
 
