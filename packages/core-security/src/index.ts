@@ -11,3 +11,4 @@ export * from './secret-redactor.js';
 export * from './protected-manifest-guard.js';
 export * from './project-script-trust-guard.js';
 export * from './audit-logger.js';
+export * from './command-policy-engine.js';

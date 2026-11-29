@@ -169,6 +169,10 @@ importers:
       '@forge/protocol':
         specifier: workspace:*
         version: link:../protocol
+    devDependencies:
+      '@types/better-sqlite3':
+        specifier: ^9.6.0
+        version: 9.6.0
 
   packages/core-tools:
     dependencies:
