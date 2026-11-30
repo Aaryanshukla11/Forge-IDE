@@ -1,15 +1,22 @@
 import {
   AUTH_HANDSHAKE_TIMEOUT_MS,
+  MAX_INBOUND_IN_FLIGHT,
   MAX_NDJSON_FRAME_BYTES,
-  parseNdjsonFrame,
-  ProtocolError,
-  RPC_ERROR_CODES,
-  serializeNdjsonFrame,
-  type JsonRpcEnvelope,
-  type JsonRpcErrorResponse,
-  type JsonRpcSuccessResponse,
+  type ProtocolError,
 } from '@forge/protocol';
-import { handleAuthHello } from './auth-handler.js';
+import { AdmissionSemaphore } from './ipc/admission-semaphore.js';
+import {
+  ConnectionSession,
+  type AuthVerificationOutcome,
+  type AuthVerifier,
+  type ConnectionAuthState,
+  type RpcHandler,
+  type RpcHandlerContext,
+} from './ipc/connection-session.js';
+import type {
+  BoundedOutboundQueueOptions,
+  OutboundBackpressureMetrics,
+} from './ipc/outbound-queue.js';
 import type {
   IpcConnection,
   IpcTransportServer,
@@ -18,14 +25,38 @@ import type {
 import { PosixUdsTransport } from './transports/posix-uds-transport.js';
 import { WindowsNamedPipeTransport } from './transports/win32-named-pipe-transport.js';
 
+export type {
+  AuthVerificationOutcome,
+  AuthVerifier,
+  ConnectionAuthState,
+  RpcHandler,
+  RpcHandlerContext,
+};
+
 export interface DaemonIpcServerOptions {
   pipePath: string;
   authToken: string;
-  authTimeoutMs?: number;
-  transport?: IpcTransportServer;
+  authTimeoutMs?: number | undefined;
+  transport?: IpcTransportServer | undefined;
+  maxFrameBytes?: number | undefined;
+  maxInFlightRequests?: number | undefined;
+  maxPendingRequestsPerConnection?: number | undefined;
+  maxInboundQueueBytes?: number | undefined;
+  shutdownGraceMs?: number | undefined;
+  outboundQueueOptions?: Omit<BoundedOutboundQueueOptions, 'onFatalError'> | undefined;
+  authVerifier?: AuthVerifier | undefined;
 }
 
-export type RpcHandler = (params: unknown) => unknown;
+export interface DaemonIpcSessionSnapshot {
+  authState: ConnectionAuthState;
+  outbound: OutboundBackpressureMetrics;
+  inbound: {
+    queuedRequests: number;
+    queuedBytes: number;
+    readPaused: boolean;
+  };
+  fatalError: ProtocolError | null;
+}
 
 function createPlatformTransport(pipePath: string): IpcTransportServer {
   if (process.platform === 'win32') {
@@ -34,24 +65,64 @@ function createPlatformTransport(pipePath: string): IpcTransportServer {
   return new PosixUdsTransport(pipePath);
 }
 
+/**
+ * Hardened Daemon Channel 2 IPC server.
+ *
+ * Delegates per-connection auth handshake, byte-level NDJSON framing, bounded serial dispatch,
+ * `$/cancelRequest` fast-path handling, and bounded `P0-RESP` egress to isolated
+ * `ConnectionSession` instances while enforcing a server-wide `MAX_INBOUND_IN_FLIGHT` permit cap.
+ */
 export class DaemonIpcServer {
   private readonly pipePath: string;
   private readonly authToken: string;
   private readonly authTimeoutMs: number;
-  private transport: IpcTransportServer | null = null;
+  private readonly maxFrameBytes: number;
+  private readonly maxPendingRequestsPerConnection: number | undefined;
+  private readonly maxInboundQueueBytes: number | undefined;
+  private readonly shutdownGraceMs: number | undefined;
+  private readonly outboundQueueOptions:
+    Omit<BoundedOutboundQueueOptions, 'onFatalError'> | undefined;
+  private readonly authVerifier: AuthVerifier | undefined;
   private readonly customTransport: IpcTransportServer | undefined;
+  private readonly semaphore: AdmissionSemaphore;
   private readonly handlers = new Map<string, RpcHandler>();
-  private readonly openConnections = new Set<IpcConnection>();
+  private readonly sessions = new Set<ConnectionSession>();
+  private transport: IpcTransportServer | null = null;
+  private stopping = false;
 
   constructor(options: DaemonIpcServerOptions) {
     this.pipePath = options.pipePath;
     this.authToken = options.authToken;
     this.authTimeoutMs = options.authTimeoutMs ?? AUTH_HANDSHAKE_TIMEOUT_MS;
+    this.maxFrameBytes = options.maxFrameBytes ?? MAX_NDJSON_FRAME_BYTES;
+    this.maxPendingRequestsPerConnection = options.maxPendingRequestsPerConnection;
+    this.maxInboundQueueBytes = options.maxInboundQueueBytes;
+    this.shutdownGraceMs = options.shutdownGraceMs;
+    this.outboundQueueOptions = options.outboundQueueOptions;
+    this.authVerifier = options.authVerifier;
     this.customTransport = options.transport;
+    this.semaphore = new AdmissionSemaphore(options.maxInFlightRequests ?? MAX_INBOUND_IN_FLIGHT);
   }
 
   registerHandler(method: string, handler: RpcHandler): void {
     this.handlers.set(method, handler);
+  }
+
+  getInFlightCount(): number {
+    return this.semaphore.inFlightCount;
+  }
+
+  getConnectionCount(): number {
+    return this.sessions.size;
+  }
+
+  getSessionSnapshots(): DaemonIpcSessionSnapshot[] {
+    return [...this.sessions].map((session) => ({
+      authState: session.authState,
+      outbound: session.getOutboundMetrics(),
+      inbound: session.getInboundStats(),
+      fatalError: session.fatalError,
+    }));
   }
 
   async start(): Promise<void> {
@@ -59,6 +130,7 @@ export class DaemonIpcServer {
       throw new Error('DaemonIpcServer is already running');
     }
 
+    this.stopping = false;
     const transport = this.customTransport ?? createPlatformTransport(this.pipePath);
     try {
       await transport.listen((conn) => {
@@ -72,16 +144,17 @@ export class DaemonIpcServer {
   }
 
   async stop(): Promise<void> {
-    for (const conn of this.openConnections) {
-      conn.destroy();
-    }
-    this.openConnections.clear();
+    this.stopping = true;
+    const activeSessions = [...this.sessions];
+    await Promise.allSettled(activeSessions.map((session) => session.shutdown()));
+    this.sessions.clear();
 
     if (this.transport) {
       const current = this.transport;
       this.transport = null;
       await current.close();
     }
+    this.stopping = false;
   }
 
   getKernelSecurityInfo(): NamedPipeKernelSecurityInfo | null {
@@ -92,187 +165,30 @@ export class DaemonIpcServer {
   }
 
   private handleConnection(conn: IpcConnection): void {
-    this.openConnections.add(conn);
-    let isAuthenticated = false;
-    let buffer = '';
+    if (this.stopping) {
+      conn.destroy();
+      return;
+    }
 
-    const authTimer = setTimeout(() => {
-      if (!isAuthenticated) {
-        const errorResponse: JsonRpcErrorResponse = {
-          jsonrpc: '2.0',
-          id: null,
-          error: {
-            code: RPC_ERROR_CODES.UNAUTHORIZED,
-            message: `Authentication timeout: auth.hello was not received within ${String(this.authTimeoutMs)}ms`,
-          },
-        };
-        try {
-          conn.write(serializeNdjsonFrame(errorResponse), () => {
-            conn.destroy();
-          });
-        } catch {
-          conn.destroy();
-        }
-      }
-    }, this.authTimeoutMs);
-
-    conn.onClose(() => {
-      clearTimeout(authTimer);
-      this.openConnections.delete(conn);
+    const session = new ConnectionSession(conn, {
+      authToken: this.authToken,
+      pipePath: this.pipePath,
+      authTimeoutMs: this.authTimeoutMs,
+      maxFrameBytes: this.maxFrameBytes,
+      maxPendingRequestsPerConnection: this.maxPendingRequestsPerConnection,
+      maxInboundQueueBytes: this.maxInboundQueueBytes,
+      shutdownGraceMs: this.shutdownGraceMs,
+      outboundQueueOptions: this.outboundQueueOptions,
+      authVerifier: this.authVerifier,
+      semaphore: this.semaphore,
+      getHandler: (method) => this.handlers.get(method),
+      onSessionClosed: (closedSession) => {
+        this.sessions.delete(closedSession);
+      },
     });
 
-    conn.onError(() => {
-      clearTimeout(authTimer);
-      this.openConnections.delete(conn);
-    });
-
-    conn.onData((chunk) => {
-      buffer += chunk.toString('utf8');
-
-      if (Buffer.byteLength(buffer, 'utf8') > MAX_NDJSON_FRAME_BYTES) {
-        clearTimeout(authTimer);
-        const errorResponse: JsonRpcErrorResponse = {
-          jsonrpc: '2.0',
-          id: null,
-          error: {
-            code: RPC_ERROR_CODES.INVALID_REQUEST,
-            message: `NDJSON frame exceeded maximum allowed size (${String(MAX_NDJSON_FRAME_BYTES)} bytes)`,
-          },
-        };
-        conn.write(serializeNdjsonFrame(errorResponse), () => {
-          conn.destroy();
-        });
-        buffer = '';
-        return;
-      }
-
-      let newlineIdx = buffer.indexOf('\n');
-      while (newlineIdx !== -1) {
-        const line = buffer.slice(0, newlineIdx).trim();
-        buffer = buffer.slice(newlineIdx + 1);
-
-        if (line.length > 0) {
-          void this.processFrame(line, conn, {
-            getIsAuthenticated: () => isAuthenticated,
-            setIsAuthenticated: (val: boolean) => {
-              isAuthenticated = val;
-              clearTimeout(authTimer);
-            },
-          });
-        }
-        newlineIdx = buffer.indexOf('\n');
-      }
-    });
-  }
-
-  private async processFrame(
-    rawLine: string,
-    conn: IpcConnection,
-    authContext: {
-      getIsAuthenticated: () => boolean;
-      setIsAuthenticated: (val: boolean) => void;
-    },
-  ): Promise<void> {
-    let envelope: JsonRpcEnvelope;
-    try {
-      envelope = parseNdjsonFrame(rawLine);
-    } catch (err: unknown) {
-      const protoErr = err instanceof ProtocolError ? err : null;
-      const errorResp: JsonRpcErrorResponse = {
-        jsonrpc: '2.0',
-        id: null,
-        error: {
-          code: protoErr?.code ?? RPC_ERROR_CODES.INVALID_REQUEST,
-          message: protoErr?.message ?? 'Malformed JSON-RPC frame',
-        },
-      };
-      conn.write(serializeNdjsonFrame(errorResp));
-      return;
-    }
-
-    if (!('id' in envelope) || !('method' in envelope)) {
-      return;
-    }
-
-    const request = envelope;
-
-    // First request must be auth.hello
-    if (request.method === 'auth.hello') {
-      const authResult = handleAuthHello(request.params, this.authToken, this.pipePath);
-      if (authResult.success) {
-        authContext.setIsAuthenticated(true);
-        const successResp: JsonRpcSuccessResponse = {
-          jsonrpc: '2.0',
-          id: request.id,
-          result: authResult.result,
-        };
-        conn.write(serializeNdjsonFrame(successResp));
-      } else {
-        const errorResp: JsonRpcErrorResponse = {
-          jsonrpc: '2.0',
-          id: request.id,
-          error: {
-            code: RPC_ERROR_CODES.UNAUTHORIZED,
-            message: `Authentication failed: ${authResult.reason}`,
-          },
-        };
-        conn.write(serializeNdjsonFrame(errorResp), () => {
-          conn.destroy();
-        });
-      }
-      return;
-    }
-
-    // All other methods require established authentication
-    if (!authContext.getIsAuthenticated()) {
-      const errorResp: JsonRpcErrorResponse = {
-        jsonrpc: '2.0',
-        id: request.id,
-        error: {
-          code: RPC_ERROR_CODES.UNAUTHORIZED,
-          message: 'Connection is unauthenticated: auth.hello is required first',
-        },
-      };
-      conn.write(serializeNdjsonFrame(errorResp), () => {
-        conn.destroy();
-      });
-      return;
-    }
-
-    // Authenticated request dispatch
-    const handler = this.handlers.get(request.method);
-    if (!handler) {
-      const errorResp: JsonRpcErrorResponse = {
-        jsonrpc: '2.0',
-        id: request.id,
-        error: {
-          code: RPC_ERROR_CODES.INVALID_REQUEST,
-          message: `Method '${request.method}' not found`,
-        },
-      };
-      conn.write(serializeNdjsonFrame(errorResp));
-      return;
-    }
-
-    try {
-      const result = await handler(request.params);
-      const successResp: JsonRpcSuccessResponse = {
-        jsonrpc: '2.0',
-        id: request.id,
-        result,
-      };
-      conn.write(serializeNdjsonFrame(successResp));
-    } catch (err: unknown) {
-      const protoErr = err instanceof ProtocolError ? err : null;
-      const errorResp: JsonRpcErrorResponse = {
-        jsonrpc: '2.0',
-        id: request.id,
-        error: {
-          code: protoErr?.code ?? RPC_ERROR_CODES.INTERNAL_ERROR,
-          message: err instanceof Error ? err.message : String(err),
-        },
-      };
-      conn.write(serializeNdjsonFrame(errorResp));
+    if (session.authState !== 'CLOSED') {
+      this.sessions.add(session);
     }
   }
 }

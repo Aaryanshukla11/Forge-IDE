@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  IpcBackpressureTelemetry,
   IpcConnection,
   IpcTransportServer,
   NamedPipeKernelSecurityInfo,
@@ -20,6 +21,9 @@ interface NativePipeEvent {
 interface NativeNamedPipeServerHandle {
   write(connId: number, data: Buffer, writeSeq: number): boolean;
   destroyConnection(connId: number): boolean;
+  pauseRead(connId: number): boolean;
+  resumeRead(connId: number): boolean;
+  getWriteTelemetry(connId: number): { nativeQueuedBytes: number; osInFlightBytes: number };
   stop(): Promise<void>;
   getSecurityInfo(): NamedPipeKernelSecurityInfo;
 }
@@ -80,12 +84,24 @@ export function loadWin32NamedPipeAddon(): Win32PipeAddon {
   return cachedAddon;
 }
 
+const WIN32_WRITE_HIGH_WATER_BYTES = 64 * 1024;
+const WIN32_WRITE_LOW_WATER_BYTES = 32 * 1024;
+
+interface PendingWriteEntry {
+  bytes: number;
+  onComplete: ((err?: Error) => void) | undefined;
+}
+
 class Win32NamedPipeConnection implements IpcConnection {
-  private readonly dataListeners: Array<(chunk: Buffer) => void> = [];
-  private readonly closeListeners: Array<() => void> = [];
-  private readonly errorListeners: Array<(err: Error) => void> = [];
-  private readonly pendingWriteCallbacks = new Map<number, () => void>();
+  private readonly dataListeners = new Set<(chunk: Buffer) => void>();
+  private readonly closeListeners = new Set<() => void>();
+  private readonly errorListeners = new Set<(err: Error) => void>();
+  private readonly drainListeners = new Set<() => void>();
+  private readonly pendingWrites = new Map<number, PendingWriteEntry>();
   private nextWriteSeq = 1;
+  private unackedBytes = 0;
+  private writeBackpressured = false;
+  private readPaused = false;
   private closed = false;
 
   constructor(
@@ -94,36 +110,115 @@ class Win32NamedPipeConnection implements IpcConnection {
   ) {}
 
   onData(listener: (chunk: Buffer) => void): void {
-    this.dataListeners.push(listener);
+    if (this.closed) {
+      return;
+    }
+    this.dataListeners.add(listener);
   }
 
   onClose(listener: () => void): void {
-    this.closeListeners.push(listener);
+    if (this.closed) {
+      queueMicrotask(() => {
+        listener();
+      });
+      return;
+    }
+    this.closeListeners.add(listener);
   }
 
   onError(listener: (err: Error) => void): void {
-    this.errorListeners.push(listener);
+    if (this.closed) {
+      return;
+    }
+    this.errorListeners.add(listener);
+  }
+
+  onDrain(listener: () => void): () => void {
+    if (this.closed) {
+      return () => {
+        // noop
+      };
+    }
+    this.drainListeners.add(listener);
+    return () => {
+      this.drainListeners.delete(listener);
+    };
   }
 
   write(data: string | Buffer, onFlushed?: () => void): void {
+    this.writeControlled(
+      data,
+      onFlushed
+        ? () => {
+            onFlushed();
+          }
+        : undefined,
+    );
+  }
+
+  writeControlled(data: string | Buffer, onComplete?: (err?: Error) => void): boolean {
     if (this.closed) {
-      if (onFlushed) {
-        queueMicrotask(onFlushed);
+      if (onComplete) {
+        queueMicrotask(() => {
+          onComplete(new Error('Win32 named pipe connection closed'));
+        });
       }
-      return;
+      return false;
     }
 
     const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
     const seq = this.nextWriteSeq++;
-    if (onFlushed) {
-      this.pendingWriteCallbacks.set(seq, onFlushed);
-    }
+    this.pendingWrites.set(seq, { bytes: buf.byteLength, onComplete });
+    this.unackedBytes += buf.byteLength;
 
     const posted = this.nativeHandle.write(this.connId, buf, seq);
-    if (!posted && onFlushed) {
-      this.pendingWriteCallbacks.delete(seq);
-      queueMicrotask(onFlushed);
+    if (!posted) {
+      this.pendingWrites.delete(seq);
+      this.unackedBytes = Math.max(0, this.unackedBytes - buf.byteLength);
+      if (onComplete) {
+        queueMicrotask(() => {
+          onComplete(new Error('Win32 named pipe write rejected by native server'));
+        });
+      }
+      return false;
     }
+
+    const belowHighWater = this.unackedBytes < WIN32_WRITE_HIGH_WATER_BYTES;
+    if (!belowHighWater) {
+      this.writeBackpressured = true;
+    }
+    return belowHighWater;
+  }
+
+  pause(): void {
+    if (!this.closed && !this.readPaused) {
+      this.readPaused = true;
+      this.nativeHandle.pauseRead(this.connId);
+    }
+  }
+
+  resume(): void {
+    if (!this.closed && this.readPaused) {
+      this.readPaused = false;
+      this.nativeHandle.resumeRead(this.connId);
+    }
+  }
+
+  getWriteTelemetry(): IpcBackpressureTelemetry {
+    if (this.closed) {
+      return { jsPendingBytes: 0, nativeQueuedBytes: 0, osInFlightBytes: 0 };
+    }
+    const nativeSnap = this.nativeHandle.getWriteTelemetry(this.connId);
+    const totalUnacked = this.unackedBytes;
+    const nativeQueuedBytes = Math.min(totalUnacked, Math.max(0, nativeSnap.nativeQueuedBytes));
+    const remaining = Math.max(0, totalUnacked - nativeQueuedBytes);
+    const osInFlightBytes = Math.min(remaining, Math.max(0, nativeSnap.osInFlightBytes));
+    const jsPendingBytes = Math.max(0, remaining - osInFlightBytes);
+    return {
+      jsPendingBytes,
+      nativeQueuedBytes,
+      osInFlightBytes,
+    };
   }
 
   destroy(): void {
@@ -134,21 +229,36 @@ class Win32NamedPipeConnection implements IpcConnection {
   }
 
   emitData(chunk: Buffer): void {
-    for (const listener of this.dataListeners) {
+    for (const listener of [...this.dataListeners]) {
       listener(chunk);
     }
   }
 
-  emitWriteAck(writeSeq: number): void {
-    const cb = this.pendingWriteCallbacks.get(writeSeq);
-    if (cb) {
-      this.pendingWriteCallbacks.delete(writeSeq);
-      cb();
+  emitWriteAck(writeSeq: number, ok = true, errorMessage?: string): void {
+    const entry = this.pendingWrites.get(writeSeq);
+    if (entry) {
+      this.pendingWrites.delete(writeSeq);
+      this.unackedBytes = Math.max(0, this.unackedBytes - entry.bytes);
+      const err = ok ? undefined : new Error(errorMessage ?? 'Win32 pipe write failed');
+      if (entry.onComplete) {
+        entry.onComplete(err);
+      }
+    }
+
+    if (
+      !this.closed &&
+      this.writeBackpressured &&
+      this.unackedBytes <= WIN32_WRITE_LOW_WATER_BYTES
+    ) {
+      this.writeBackpressured = false;
+      for (const listener of [...this.drainListeners]) {
+        listener();
+      }
     }
   }
 
   emitError(err: Error): void {
-    for (const listener of this.errorListeners) {
+    for (const listener of [...this.errorListeners]) {
       listener(err);
     }
   }
@@ -159,12 +269,23 @@ class Win32NamedPipeConnection implements IpcConnection {
     }
     this.closed = true;
 
-    for (const cb of this.pendingWriteCallbacks.values()) {
-      cb();
-    }
-    this.pendingWriteCallbacks.clear();
+    const pending = [...this.pendingWrites.values()];
+    this.pendingWrites.clear();
+    this.unackedBytes = 0;
+    this.writeBackpressured = false;
 
-    for (const listener of this.closeListeners) {
+    const closeErr = new Error('Win32 named pipe connection closed');
+    for (const entry of pending) {
+      entry.onComplete?.(closeErr);
+    }
+
+    const listeners = [...this.closeListeners];
+    this.dataListeners.clear();
+    this.closeListeners.clear();
+    this.errorListeners.clear();
+    this.drainListeners.clear();
+
+    for (const listener of listeners) {
       listener();
     }
   }
@@ -257,7 +378,7 @@ export class WindowsNamedPipeTransport implements IpcTransportServer {
       case 'writeAck': {
         const conn = this.connections.get(ev.connId);
         if (conn && ev.writeSeq !== undefined) {
-          conn.emitWriteAck(ev.writeSeq);
+          conn.emitWriteAck(ev.writeSeq, ev.ok ?? true, ev.message);
         }
         break;
       }

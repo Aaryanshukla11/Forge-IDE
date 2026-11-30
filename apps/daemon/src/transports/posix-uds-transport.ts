@@ -1,10 +1,27 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import type { IpcConnection, IpcTransportServer } from './ipc-transport.js';
+import type {
+  IpcBackpressureTelemetry,
+  IpcConnection,
+  IpcTransportServer,
+} from './ipc-transport.js';
 
 class PosixUdsConnection implements IpcConnection {
-  constructor(private readonly socket: net.Socket) {}
+  private readonly drainListeners = new Set<() => void>();
+  private readonly onSocketDrain = () => {
+    for (const listener of [...this.drainListeners]) {
+      listener();
+    }
+  };
+
+  constructor(private readonly socket: net.Socket) {
+    this.socket.on('drain', this.onSocketDrain);
+    this.socket.once('close', () => {
+      this.drainListeners.clear();
+      this.socket.off('drain', this.onSocketDrain);
+    });
+  }
 
   onData(listener: (chunk: Buffer) => void): void {
     this.socket.on('data', listener);
@@ -20,21 +37,66 @@ class PosixUdsConnection implements IpcConnection {
     this.socket.on('error', listener);
   }
 
-  write(data: string | Buffer, onFlushed?: () => void): void {
+  onDrain(listener: () => void): () => void {
     if (this.socket.destroyed) {
-      if (onFlushed) {
-        queueMicrotask(onFlushed);
+      return () => {
+        // noop
+      };
+    }
+    this.drainListeners.add(listener);
+    return () => {
+      this.drainListeners.delete(listener);
+    };
+  }
+
+  write(data: string | Buffer, onFlushed?: () => void): void {
+    this.writeControlled(
+      data,
+      onFlushed
+        ? () => {
+            onFlushed();
+          }
+        : undefined,
+    );
+  }
+
+  writeControlled(data: string | Buffer, onComplete?: (err?: Error) => void): boolean {
+    if (this.socket.destroyed) {
+      if (onComplete) {
+        queueMicrotask(() => {
+          onComplete(new Error('POSIX UDS socket destroyed'));
+        });
       }
-      return;
+      return false;
     }
 
-    if (onFlushed) {
-      this.socket.write(data, () => {
-        onFlushed();
+    if (onComplete) {
+      return this.socket.write(data, (err?: Error | null) => {
+        onComplete(err ?? undefined);
       });
-    } else {
-      this.socket.write(data);
     }
+
+    return this.socket.write(data);
+  }
+
+  pause(): void {
+    if (!this.socket.destroyed) {
+      this.socket.pause();
+    }
+  }
+
+  resume(): void {
+    if (!this.socket.destroyed) {
+      this.socket.resume();
+    }
+  }
+
+  getWriteTelemetry(): IpcBackpressureTelemetry {
+    return {
+      jsPendingBytes: 0,
+      nativeQueuedBytes: 0,
+      osInFlightBytes: this.socket.destroyed ? 0 : this.socket.writableLength,
+    };
   }
 
   destroy(): void {

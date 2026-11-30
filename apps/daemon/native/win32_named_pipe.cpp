@@ -37,6 +37,7 @@ constexpr ULONG_PTR KEY_PIPE_IO = 1;
 constexpr ULONG_PTR KEY_COMMAND = 2;
 constexpr DWORD PIPE_BUFFER_BYTES = 65536;
 constexpr size_t READ_CHUNK_BYTES = 65536;
+constexpr size_t MAX_NATIVE_WRITE_QUEUE_BYTES = 32 * 1024 * 1024;
 
 std::string FormatWin32Error(DWORD code) {
   LPWSTR buf = nullptr;
@@ -272,7 +273,7 @@ struct IoOverlapped : OVERLAPPED {
       : OVERLAPPED{}, kind(k), connId(cid), buf(bufSize) {}
 };
 
-enum class CmdKind { Write, DestroyConn, Stop };
+enum class CmdKind { Write, DestroyConn, PauseRead, ResumeRead, Stop };
 
 struct PendingWriteChunk {
   std::vector<uint8_t> data;
@@ -296,13 +297,22 @@ struct JsEvent {
   std::string message;
 };
 
+struct ConnTelemetry {
+  std::atomic<size_t> nativeQueuedBytes{0};
+  std::atomic<size_t> osInFlightBytes{0};
+};
+
 struct ConnState {
   uint64_t id;
   HANDLE hPipe = INVALID_HANDLE_VALUE;
   bool closed = false;
   bool closeEmitted = false;
   bool readInFlight = false;
+  bool readPaused = false;
   bool writeInFlight = false;
+  size_t nativeQueuedBytes = 0;
+  size_t osInFlightBytes = 0;
+  std::shared_ptr<ConnTelemetry> telemetry = std::make_shared<ConnTelemetry>();
   std::deque<PendingWriteChunk> writeQueue;
 };
 
@@ -318,6 +328,9 @@ class Win32PipeServerContext {
   size_t pendingIo = 0;
   uint64_t nextConnId = 1;
   std::unordered_map<uint64_t, std::unique_ptr<ConnState>> conns;
+
+  std::mutex telemetryMutex;
+  std::unordered_map<uint64_t, std::shared_ptr<ConnTelemetry>> connTelemetry;
 
   std::mutex cmdMutex;
   bool acceptingCommands = false;
@@ -417,6 +430,24 @@ class Win32PipeServerContext {
     return true;
   }
 
+  void GetWriteTelemetry(uint64_t connId, size_t& nativeQueuedOut, size_t& osInFlightOut) {
+    std::shared_ptr<ConnTelemetry> snap;
+    {
+      std::lock_guard<std::mutex> lock(telemetryMutex);
+      auto it = connTelemetry.find(connId);
+      if (it != connTelemetry.end()) {
+        snap = it->second;
+      }
+    }
+    if (snap) {
+      nativeQueuedOut = snap->nativeQueuedBytes.load(std::memory_order_relaxed);
+      osInFlightOut = snap->osInFlightBytes.load(std::memory_order_relaxed);
+    } else {
+      nativeQueuedOut = 0;
+      osInFlightOut = 0;
+    }
+  }
+
   void JoinWorkerAndCleanup() {
     if (worker.joinable()) {
       worker.join();
@@ -512,8 +543,15 @@ class Win32PipeServerContext {
     return false;
   }
 
+  void SyncTelemetry(ConnState& conn) {
+    if (conn.telemetry) {
+      conn.telemetry->nativeQueuedBytes.store(conn.nativeQueuedBytes, std::memory_order_relaxed);
+      conn.telemetry->osInFlightBytes.store(conn.osInFlightBytes, std::memory_order_relaxed);
+    }
+  }
+
   void StartRead(ConnState& conn) {
-    if (stopping || conn.closed || conn.hPipe == INVALID_HANDLE_VALUE) return;
+    if (stopping || conn.closed || conn.readPaused || conn.readInFlight || conn.hPipe == INVALID_HANDLE_VALUE) return;
     auto ov = std::make_unique<IoOverlapped>(IoOpKind::Read, conn.id, READ_CHUNK_BYTES);
     conn.readInFlight = true;
     pendingIo++;
@@ -545,8 +583,15 @@ class Win32PipeServerContext {
 
     PendingWriteChunk chunk = std::move(conn.writeQueue.front());
     conn.writeQueue.pop_front();
+    const size_t chunkBytes = chunk.data.size();
+    if (conn.nativeQueuedBytes >= chunkBytes) {
+      conn.nativeQueuedBytes -= chunkBytes;
+    } else {
+      conn.nativeQueuedBytes = 0;
+    }
 
     if (chunk.data.empty()) {
+      SyncTelemetry(conn);
       auto ack = std::make_unique<JsEvent>();
       ack->type = JsEvent::Type::WriteAck;
       ack->connId = conn.id;
@@ -562,6 +607,8 @@ class Win32PipeServerContext {
     ov->buf = std::move(chunk.data);
 
     conn.writeInFlight = true;
+    conn.osInFlightBytes = ov->buf.size();
+    SyncTelemetry(conn);
     pendingIo++;
 
     DWORD dummy = 0;
@@ -576,11 +623,14 @@ class Win32PipeServerContext {
       if (err != ERROR_IO_PENDING) {
         pendingIo--;
         conn.writeInFlight = false;
+        conn.osInFlightBytes = 0;
+        SyncTelemetry(conn);
         auto ack = std::make_unique<JsEvent>();
         ack->type = JsEvent::Type::WriteAck;
         ack->connId = conn.id;
         ack->writeSeq = ov->writeSeq;
         ack->ok = false;
+        ack->message = "WriteFile failed: " + FormatWin32Error(err);
         EmitEvent(std::move(ack));
         CloseConnection(conn);
         return;
@@ -602,13 +652,24 @@ class Win32PipeServerContext {
     while (!conn.writeQueue.empty()) {
       PendingWriteChunk failed = std::move(conn.writeQueue.front());
       conn.writeQueue.pop_front();
+      if (conn.nativeQueuedBytes >= failed.data.size()) {
+        conn.nativeQueuedBytes -= failed.data.size();
+      } else {
+        conn.nativeQueuedBytes = 0;
+      }
       auto ack = std::make_unique<JsEvent>();
       ack->type = JsEvent::Type::WriteAck;
       ack->connId = conn.id;
       ack->writeSeq = failed.writeSeq;
       ack->ok = false;
+      ack->message = "Pipe connection closed before write flush";
       EmitEvent(std::move(ack));
     }
+    conn.nativeQueuedBytes = 0;
+    if (!conn.writeInFlight) {
+      conn.osInFlightBytes = 0;
+    }
+    SyncTelemetry(conn);
 
     if (!conn.closeEmitted) {
       conn.closeEmitted = true;
@@ -622,6 +683,10 @@ class Win32PipeServerContext {
   void MaybeEraseConnection(uint64_t connId) {
     auto it = conns.find(connId);
     if (it != conns.end() && it->second->closed && !it->second->readInFlight && !it->second->writeInFlight) {
+      {
+        std::lock_guard<std::mutex> lock(telemetryMutex);
+        connTelemetry.erase(connId);
+      }
       conns.erase(it);
     }
   }
@@ -644,6 +709,10 @@ class Win32PipeServerContext {
     auto conn = std::make_unique<ConnState>();
     conn->id = cid;
     conn->hPipe = connectedPipe;
+    {
+      std::lock_guard<std::mutex> lock(telemetryMutex);
+      connTelemetry.emplace(cid, conn->telemetry);
+    }
     ConnState* connPtr = conn.get();
     conns.emplace(cid, std::move(conn));
 
@@ -681,12 +750,45 @@ class Win32PipeServerContext {
           ack->connId = cmd.connId;
           ack->writeSeq = cmd.writeSeq;
           ack->ok = false;
+          ack->message = "Pipe connection closed";
           EmitEvent(std::move(ack));
           return;
         }
-        it->second->writeQueue.push_back(PendingWriteChunk{std::move(cmd.data), cmd.writeSeq});
-        StartNextWrite(*it->second);
+        ConnState& conn = *it->second;
+        if (cmd.data.size() > MAX_NATIVE_WRITE_QUEUE_BYTES ||
+            conn.nativeQueuedBytes > MAX_NATIVE_WRITE_QUEUE_BYTES - cmd.data.size()) {
+          auto ack = std::make_unique<JsEvent>();
+          ack->type = JsEvent::Type::WriteAck;
+          ack->connId = cmd.connId;
+          ack->writeSeq = cmd.writeSeq;
+          ack->ok = false;
+          ack->message = "Native write queue overflow";
+          EmitEvent(std::move(ack));
+          CloseConnection(conn);
+          MaybeEraseConnection(cmd.connId);
+          return;
+        }
+        conn.nativeQueuedBytes += cmd.data.size();
+        conn.writeQueue.push_back(PendingWriteChunk{std::move(cmd.data), cmd.writeSeq});
+        SyncTelemetry(conn);
+        StartNextWrite(conn);
         MaybeEraseConnection(cmd.connId);
+        break;
+      }
+      case CmdKind::PauseRead: {
+        auto it = conns.find(cmd.connId);
+        if (it != conns.end() && !it->second->closed) {
+          it->second->readPaused = true;
+        }
+        break;
+      }
+      case CmdKind::ResumeRead: {
+        auto it = conns.find(cmd.connId);
+        if (it != conns.end() && !it->second->closed) {
+          it->second->readPaused = false;
+          StartRead(*it->second);
+          MaybeEraseConnection(cmd.connId);
+        }
         break;
       }
       case CmdKind::DestroyConn: {
@@ -755,12 +857,17 @@ class Win32PipeServerContext {
         if (it == conns.end()) break;
         ConnState& conn = *it->second;
         conn.writeInFlight = false;
+        conn.osInFlightBytes = 0;
+        SyncTelemetry(conn);
 
         auto ack = std::make_unique<JsEvent>();
         ack->type = JsEvent::Type::WriteAck;
         ack->connId = ov->connId;
         ack->writeSeq = ov->writeSeq;
         ack->ok = (ok != FALSE);
+        if (!ok) {
+          ack->message = "WriteFile completion failed: " + FormatWin32Error(err);
+        }
         EmitEvent(std::move(ack));
 
         if (!ok || stopping || conn.closed) {
@@ -840,6 +947,12 @@ void CallJsEventCallback(napi_env env, napi_value jsCallback, void* /*context*/,
     napi_value okVal;
     napi_get_boolean(env, ev->ok, &okVal);
     napi_set_named_property(env, eventObj, "ok", okVal);
+
+    if (!ev->message.empty()) {
+      napi_value msgVal;
+      napi_create_string_utf8(env, ev->message.c_str(), NAPI_AUTO_LENGTH, &msgVal);
+      napi_set_named_property(env, eventObj, "message", msgVal);
+    }
   } else if (ev->type == JsEvent::Type::ServerError) {
     napi_value msgVal;
     napi_create_string_utf8(env, ev->message.c_str(), NAPI_AUTO_LENGTH, &msgVal);
@@ -997,6 +1110,82 @@ napi_value ServerDestroyConn(napi_env env, napi_callback_info info) {
   return ret;
 }
 
+napi_value ServerPauseRead(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1];
+  napi_value thisVal;
+  napi_get_cb_info(env, info, &argc, args, &thisVal, nullptr);
+
+  Win32PipeServerContext* ctx = nullptr;
+  napi_unwrap(env, thisVal, reinterpret_cast<void**>(&ctx));
+
+  double connIdD = 0;
+  napi_get_value_double(env, args[0], &connIdD);
+
+  auto cmd = std::make_unique<WorkerCommand>();
+  cmd->kind = CmdKind::PauseRead;
+  cmd->connId = static_cast<uint64_t>(connIdD);
+
+  bool posted = ctx != nullptr && ctx->PostCommand(std::move(cmd));
+  napi_value ret;
+  napi_get_boolean(env, posted, &ret);
+  return ret;
+}
+
+napi_value ServerResumeRead(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1];
+  napi_value thisVal;
+  napi_get_cb_info(env, info, &argc, args, &thisVal, nullptr);
+
+  Win32PipeServerContext* ctx = nullptr;
+  napi_unwrap(env, thisVal, reinterpret_cast<void**>(&ctx));
+
+  double connIdD = 0;
+  napi_get_value_double(env, args[0], &connIdD);
+
+  auto cmd = std::make_unique<WorkerCommand>();
+  cmd->kind = CmdKind::ResumeRead;
+  cmd->connId = static_cast<uint64_t>(connIdD);
+
+  bool posted = ctx != nullptr && ctx->PostCommand(std::move(cmd));
+  napi_value ret;
+  napi_get_boolean(env, posted, &ret);
+  return ret;
+}
+
+napi_value ServerGetWriteTelemetry(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1];
+  napi_value thisVal;
+  napi_get_cb_info(env, info, &argc, args, &thisVal, nullptr);
+
+  Win32PipeServerContext* ctx = nullptr;
+  napi_unwrap(env, thisVal, reinterpret_cast<void**>(&ctx));
+
+  double connIdD = 0;
+  napi_get_value_double(env, args[0], &connIdD);
+
+  size_t nativeQueued = 0;
+  size_t osInFlight = 0;
+  if (ctx != nullptr) {
+    ctx->GetWriteTelemetry(static_cast<uint64_t>(connIdD), nativeQueued, osInFlight);
+  }
+
+  napi_value obj;
+  napi_create_object(env, &obj);
+
+  napi_value nativeVal;
+  napi_create_double(env, static_cast<double>(nativeQueued), &nativeVal);
+  napi_set_named_property(env, obj, "nativeQueuedBytes", nativeVal);
+
+  napi_value osVal;
+  napi_create_double(env, static_cast<double>(osInFlight), &osVal);
+  napi_set_named_property(env, obj, "osInFlightBytes", osVal);
+
+  return obj;
+}
+
 napi_value ServerGetSecurityInfo(napi_env env, napi_callback_info info) {
   napi_value thisVal;
   napi_get_cb_info(env, info, nullptr, nullptr, &thisVal, nullptr);
@@ -1092,14 +1281,20 @@ napi_value CreateNamedPipeServer(napi_env env, napi_callback_info info) {
   napi_create_object(env, &serverObj);
   napi_wrap(env, serverObj, ctx, FinalizeServerContext, nullptr, nullptr);
 
-  napi_value fnWrite, fnDestroyConn, fnStop, fnSecurityInfo;
+  napi_value fnWrite, fnDestroyConn, fnPauseRead, fnResumeRead, fnGetWriteTelemetry, fnStop, fnSecurityInfo;
   napi_create_function(env, "write", NAPI_AUTO_LENGTH, ServerWrite, nullptr, &fnWrite);
   napi_create_function(env, "destroyConnection", NAPI_AUTO_LENGTH, ServerDestroyConn, nullptr, &fnDestroyConn);
+  napi_create_function(env, "pauseRead", NAPI_AUTO_LENGTH, ServerPauseRead, nullptr, &fnPauseRead);
+  napi_create_function(env, "resumeRead", NAPI_AUTO_LENGTH, ServerResumeRead, nullptr, &fnResumeRead);
+  napi_create_function(env, "getWriteTelemetry", NAPI_AUTO_LENGTH, ServerGetWriteTelemetry, nullptr, &fnGetWriteTelemetry);
   napi_create_function(env, "stop", NAPI_AUTO_LENGTH, ServerStop, nullptr, &fnStop);
   napi_create_function(env, "getSecurityInfo", NAPI_AUTO_LENGTH, ServerGetSecurityInfo, nullptr, &fnSecurityInfo);
 
   napi_set_named_property(env, serverObj, "write", fnWrite);
   napi_set_named_property(env, serverObj, "destroyConnection", fnDestroyConn);
+  napi_set_named_property(env, serverObj, "pauseRead", fnPauseRead);
+  napi_set_named_property(env, serverObj, "resumeRead", fnResumeRead);
+  napi_set_named_property(env, serverObj, "getWriteTelemetry", fnGetWriteTelemetry);
   napi_set_named_property(env, serverObj, "stop", fnStop);
   napi_set_named_property(env, serverObj, "getSecurityInfo", fnSecurityInfo);
 
