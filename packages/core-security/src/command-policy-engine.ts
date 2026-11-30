@@ -17,6 +17,7 @@ export interface DirectExecParams {
   args: string[];
   cwd: string;
   permissionMode?: PermissionMode;
+  workspaceId?: string;
   workspaceRoot?: string;
   trustGuard?: ProjectScriptTrustGuard;
 }
@@ -328,11 +329,36 @@ export function evaluateDirectExec(params: DirectExecParams): CommandPolicyResul
       };
     }
 
-    // In standard or trusted mode, verification command execution requires script trust check
+    // In standard or trusted mode, verification command execution requires workspace-scoped script trust check
     if (params.trustGuard && params.workspaceRoot) {
       const targetScript = `${baseExe} ${firstArg}`;
+      if (!params.workspaceId || !params.workspaceId.trim()) {
+        return {
+          decision: 'ask',
+          reason: `Verification command '${targetScript}' requires valid workspaceId for script trust verification`,
+          pathType: 'direct_exec',
+          redactedCommand: `${baseExe} ${fullArgsString}`,
+        };
+      }
+
       const scriptScope = `script:package.json:${firstArg}`;
-      const trustCheck = params.trustGuard.evaluateTrust(params.workspaceRoot, scriptScope);
+      let trustCheck;
+      try {
+        trustCheck = params.trustGuard.evaluateTrust(
+          params.workspaceId,
+          params.workspaceRoot,
+          scriptScope,
+        );
+      } catch (err) {
+        return {
+          decision: 'ask',
+          reason: `Script trust verification failed closed for '${targetScript}': ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+          pathType: 'direct_exec',
+          redactedCommand: `${baseExe} ${fullArgsString}`,
+        };
+      }
 
       if (trustCheck.trusted) {
         return {

@@ -157,6 +157,8 @@ describe('core-security: ProtectedManifestGuard', () => {
 
 describe('core-security: ProjectScriptTrustGuard (AUD-002)', () => {
   const tempDir = path.join(os.tmpdir(), `forge-trust-test-${String(Date.now())}`);
+  const wsA = '12345678-1234-4234-8234-123456789abc';
+  const wsB = 'abcdef01-2345-4678-9abc-def012345678';
 
   beforeEach(() => {
     fs.mkdirSync(tempDir, { recursive: true });
@@ -184,14 +186,14 @@ describe('core-security: ProjectScriptTrustGuard (AUD-002)', () => {
       fs.writeFileSync(cfgPath, 'export default {};');
 
       // 1. Initial evaluation without explicit trust fails
-      const check1 = trustGuard.evaluateTrust(tempDir, 'script:package.json:test');
+      const check1 = trustGuard.evaluateTrust(wsA, tempDir, 'script:package.json:test');
       expect(check1.trusted).toBe(false);
       expect(check1.reason).toBe('untrusted_script');
 
       // 2. Grant explicit trust
       const entry = trustGuard.grantTrust({
         workspaceRoot: tempDir,
-        workspaceId: '12345678-1234-4234-8234-123456789abc',
+        workspaceId: wsA,
         scriptScope: 'script:package.json:test',
         scriptTarget: 'pnpm test',
         definingFile: 'package.json',
@@ -203,33 +205,222 @@ describe('core-security: ProjectScriptTrustGuard (AUD-002)', () => {
       expect(entry.configDependencies).toHaveLength(1);
 
       // 3. Evaluation is now trusted
-      const check2 = trustGuard.evaluateTrust(tempDir, 'script:package.json:test');
+      const check2 = trustGuard.evaluateTrust(wsA, tempDir, 'script:package.json:test');
       expect(check2.trusted).toBe(true);
 
       // 4. Modify config dependency on disk -> triggers dependency drift invalidation
       fs.writeFileSync(cfgPath, 'export default { test: { globals: true } };');
-      const check3 = trustGuard.evaluateTrust(tempDir, 'script:package.json:test');
+      const check3 = trustGuard.evaluateTrust(wsA, tempDir, 'script:package.json:test');
       expect(check3.trusted).toBe(false);
       expect(check3.reason).toBe('dependency_drift');
 
       // Verify DB record transitioned to invalidated_drift
-      const entries = trustGuard.getTrustEntries('script:package.json:test');
+      const entries = trustGuard.getTrustEntries(wsA, 'script:package.json:test');
       expect(entries[0]?.trustState).toBe('invalidated_drift');
       expect(entries[0]?.invalidationReason).toBe('dependency_drift');
 
       // 5. Revocation test
       trustGuard.grantTrust({
         workspaceRoot: tempDir,
-        workspaceId: '12345678-1234-4234-8234-123456789abc',
+        workspaceId: wsA,
         scriptScope: 'script:package.json:build',
         scriptTarget: 'pnpm build',
         definingFile: 'package.json',
         trustedBy: 'user_approval_gate',
       });
-      trustGuard.revokeTrust('script:package.json:build');
-      const checkRevoked = trustGuard.evaluateTrust(tempDir, 'script:package.json:build');
+      trustGuard.revokeTrust(wsA, 'script:package.json:build');
+      const checkRevoked = trustGuard.evaluateTrust(wsA, tempDir, 'script:package.json:build');
       expect(checkRevoked.trusted).toBe(false);
       expect(checkRevoked.reason).toBe('untrusted_script');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('isolates trust and revocation strictly per workspaceId', () => {
+    const db = openSqliteDatabase(':memory:');
+    const rootA = path.join(tempDir, 'ws-a');
+    const rootB = path.join(tempDir, 'ws-b');
+    fs.mkdirSync(rootA, { recursive: true });
+    fs.mkdirSync(rootB, { recursive: true });
+    fs.writeFileSync(
+      path.join(rootA, 'package.json'),
+      JSON.stringify({ scripts: { test: 'vitest' } }),
+    );
+    fs.writeFileSync(
+      path.join(rootB, 'package.json'),
+      JSON.stringify({ scripts: { test: 'vitest' } }),
+    );
+
+    try {
+      runMigrations(db, WORKSPACE_MIGRATIONS);
+      const trustGuard = new ProjectScriptTrustGuard(db);
+
+      // Grant trust in Workspace A (specific + workspace_all_scripts)
+      trustGuard.grantTrust({
+        workspaceRoot: rootA,
+        workspaceId: wsA,
+        scriptScope: 'script:package.json:test',
+        scriptTarget: 'pnpm test',
+        definingFile: 'package.json',
+        trustedBy: 'user_explicit_dialog',
+      });
+      trustGuard.grantTrust({
+        workspaceRoot: rootA,
+        workspaceId: wsA,
+        scriptScope: 'workspace_all_scripts',
+        scriptTarget: 'pnpm *',
+        definingFile: 'package.json',
+        trustedBy: 'user_explicit_dialog',
+      });
+
+      // Workspace A is trusted
+      expect(trustGuard.evaluateTrust(wsA, rootA, 'script:package.json:test').trusted).toBe(true);
+
+      // Workspace B MUST NOT be authorized by Workspace A's trust (even for workspace_all_scripts or pointing to rootA)
+      const checkBOnRootB = trustGuard.evaluateTrust(wsB, rootB, 'script:package.json:test');
+      expect(checkBOnRootB.trusted).toBe(false);
+      expect(checkBOnRootB.reason).toBe('untrusted_script');
+
+      const checkBOnRootA = trustGuard.evaluateTrust(wsB, rootA, 'script:package.json:test');
+      expect(checkBOnRootA.trusted).toBe(false);
+      expect(checkBOnRootA.reason).toBe('untrusted_script');
+
+      // Grant trust in Workspace B too
+      trustGuard.grantTrust({
+        workspaceRoot: rootB,
+        workspaceId: wsB,
+        scriptScope: 'script:package.json:test',
+        scriptTarget: 'pnpm test',
+        definingFile: 'package.json',
+        trustedBy: 'user_explicit_dialog',
+      });
+
+      // Querying entries is strictly workspace-scoped
+      expect(trustGuard.getTrustEntries(wsA)).toHaveLength(2);
+      expect(trustGuard.getTrustEntries(wsB)).toHaveLength(1);
+      expect(trustGuard.getTrustEntries(wsB)[0]?.workspaceId).toBe(wsB);
+
+      // Revoke in Workspace A -> MUST NOT revoke Workspace B
+      trustGuard.revokeTrust(wsA, 'script:package.json:test');
+      trustGuard.revokeTrust(wsA, 'workspace_all_scripts');
+      expect(trustGuard.evaluateTrust(wsA, rootA, 'script:package.json:test').trusted).toBe(false);
+      expect(trustGuard.evaluateTrust(wsB, rootB, 'script:package.json:test').trusted).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('validates workspace identity, path containment, missing dependencies, and corrupted dependency JSON', () => {
+    const db = openSqliteDatabase(':memory:');
+    const wsRoot = path.join(tempDir, 'repo');
+    const outsideFile = path.join(tempDir, 'outside.json');
+    fs.mkdirSync(wsRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(wsRoot, 'package.json'),
+      JSON.stringify({ scripts: { test: 'vitest' } }),
+    );
+    fs.writeFileSync(outsideFile, JSON.stringify({ scripts: { test: 'evil' } }));
+
+    try {
+      runMigrations(db, WORKSPACE_MIGRATIONS);
+      const trustGuard = new ProjectScriptTrustGuard(db);
+
+      // Invalid workspaceId throws
+      expect(() =>
+        trustGuard.grantTrust({
+          workspaceRoot: wsRoot,
+          workspaceId: 'not-a-uuid',
+          scriptScope: 'script:package.json:test',
+          scriptTarget: 'pnpm test',
+          definingFile: 'package.json',
+          trustedBy: 'user_explicit_dialog',
+        }),
+      ).toThrow(/Invalid workspaceId/);
+
+      // Defining file outside workspaceRoot throws
+      expect(() =>
+        trustGuard.grantTrust({
+          workspaceRoot: wsRoot,
+          workspaceId: wsA,
+          scriptScope: 'script:package.json:test',
+          scriptTarget: 'pnpm test',
+          definingFile: '../outside.json',
+          trustedBy: 'user_explicit_dialog',
+        }),
+      ).toThrow(/escapes workspaceRoot/);
+
+      // Config dependency outside workspaceRoot throws
+      expect(() =>
+        trustGuard.grantTrust({
+          workspaceRoot: wsRoot,
+          workspaceId: wsA,
+          scriptScope: 'script:package.json:test',
+          scriptTarget: 'pnpm test',
+          definingFile: 'package.json',
+          configDependencyPaths: ['../outside.json'],
+          trustedBy: 'user_explicit_dialog',
+        }),
+      ).toThrow(/escapes workspaceRoot/);
+
+      // Missing config dependency fails closed on grantTrust (does NOT silently drop it)
+      expect(() =>
+        trustGuard.grantTrust({
+          workspaceRoot: wsRoot,
+          workspaceId: wsA,
+          scriptScope: 'script:package.json:test',
+          scriptTarget: 'pnpm test',
+          definingFile: 'package.json',
+          configDependencyPaths: ['missing.config.ts'],
+          trustedBy: 'user_explicit_dialog',
+        }),
+      ).toThrow(/missing or unreadable/);
+
+      // Deleted config dependency fails closed on evaluateTrust
+      fs.writeFileSync(path.join(wsRoot, 'tsconfig.json'), '{}');
+      trustGuard.grantTrust({
+        workspaceRoot: wsRoot,
+        workspaceId: wsA,
+        scriptScope: 'script:package.json:test',
+        scriptTarget: 'pnpm test',
+        definingFile: 'package.json',
+        configDependencyPaths: ['tsconfig.json'],
+        trustedBy: 'user_explicit_dialog',
+      });
+      fs.unlinkSync(path.join(wsRoot, 'tsconfig.json'));
+      const missingDepEval = trustGuard.evaluateTrust(wsA, wsRoot, 'script:package.json:test');
+      expect(missingDepEval.trusted).toBe(false);
+      expect(missingDepEval.reason).toBe('dependency_drift');
+
+      // Corrupted persisted config_dependencies_json fails closed cleanly
+      const entry2 = trustGuard.grantTrust({
+        workspaceRoot: wsRoot,
+        workspaceId: wsA,
+        scriptScope: 'script:package.json:lint',
+        scriptTarget: 'pnpm lint',
+        definingFile: 'package.json',
+        trustedBy: 'user_explicit_dialog',
+      });
+      db.prepare('UPDATE project_script_trust SET config_dependencies_json = ? WHERE id = ?').run(
+        '{bad json',
+        entry2.id,
+      );
+      const corruptEval = trustGuard.evaluateTrust(wsA, wsRoot, 'script:package.json:lint');
+      expect(corruptEval.trusted).toBe(false);
+      expect(corruptEval.reason).toBe('invalid_dependency_manifest');
+
+      expect(() => trustGuard.getTrustEntries(wsA, 'script:package.json:lint')).toThrow(
+        /Invalid persisted config_dependencies_json/,
+      );
+
+      // Schema-invalid persisted dependency entry (non-array or bad sha256) also fails strictly
+      db.prepare('UPDATE project_script_trust SET config_dependencies_json = ? WHERE id = ?').run(
+        JSON.stringify([{ path: 'tsconfig.json', sha256: 'not-64-hex' }]),
+        entry2.id,
+      );
+      expect(() => trustGuard.getTrustEntries(wsA, 'script:package.json:lint')).toThrow(
+        /failed schema validation/,
+      );
     } finally {
       db.close();
     }

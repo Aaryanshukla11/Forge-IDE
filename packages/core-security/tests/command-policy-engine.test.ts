@@ -59,6 +59,8 @@ describe('core-security: CommandPolicyEngine (AUD-014 & AUD-002)', () => {
 
     it('gates pnpm test when script is untrusted and allows when trusted', () => {
       const db = openSqliteDatabase(':memory:');
+      const wsA = '12345678-1234-4234-8234-123456789abc';
+      const wsB = 'abcdef01-2345-4678-9abc-def012345678';
       try {
         runMigrations(db, WORKSPACE_MIGRATIONS);
         const trustGuard = new ProjectScriptTrustGuard(db);
@@ -69,6 +71,7 @@ describe('core-security: CommandPolicyEngine (AUD-014 & AUD-002)', () => {
           args: ['test'],
           cwd: tempDir,
           permissionMode: 'standard',
+          workspaceId: wsA,
           workspaceRoot: tempDir,
           trustGuard,
         });
@@ -76,21 +79,47 @@ describe('core-security: CommandPolicyEngine (AUD-014 & AUD-002)', () => {
         expect(res1.decision).toBe('ask');
         expect(res1.reason).toContain('Untrusted');
 
-        // Create package.json and grant trust
+        // Create package.json and grant trust in wsA
         const pkgPath = path.join(tempDir, 'package.json');
         fs.writeFileSync(pkgPath, JSON.stringify({ scripts: { test: 'vitest' } }));
 
         trustGuard.grantTrust({
           workspaceRoot: tempDir,
-          workspaceId: '12345678-1234-4234-8234-123456789abc',
+          workspaceId: wsA,
           scriptScope: 'script:package.json:test',
           scriptTarget: 'pnpm test',
           definingFile: 'package.json',
           trustedBy: 'user_explicit_dialog',
         });
 
-        // 2. Once trusted, auto-allows in standard mode
+        // 2. Once trusted, auto-allows in standard mode for wsA
         const res2 = CommandPolicyEngine.evaluateDirectExec({
+          executable: 'pnpm',
+          args: ['test'],
+          cwd: tempDir,
+          permissionMode: 'standard',
+          workspaceId: wsA,
+          workspaceRoot: tempDir,
+          trustGuard,
+        });
+
+        expect(res2.decision).toBe('allow');
+
+        // 2b. Different workspace wsB cannot reuse wsA trust
+        const resOtherWs = CommandPolicyEngine.evaluateDirectExec({
+          executable: 'pnpm',
+          args: ['test'],
+          cwd: tempDir,
+          permissionMode: 'standard',
+          workspaceId: wsB,
+          workspaceRoot: tempDir,
+          trustGuard,
+        });
+
+        expect(resOtherWs.decision).toBe('ask');
+
+        // 2c. Missing workspaceId fails closed
+        const resMissingWs = CommandPolicyEngine.evaluateDirectExec({
           executable: 'pnpm',
           args: ['test'],
           cwd: tempDir,
@@ -99,7 +128,7 @@ describe('core-security: CommandPolicyEngine (AUD-014 & AUD-002)', () => {
           trustGuard,
         });
 
-        expect(res2.decision).toBe('allow');
+        expect(resMissingWs.decision).toBe('ask');
 
         // 3. In strict mode, verification commands always prompt
         const resStrict = CommandPolicyEngine.evaluateDirectExec({
@@ -107,6 +136,7 @@ describe('core-security: CommandPolicyEngine (AUD-014 & AUD-002)', () => {
           args: ['test'],
           cwd: tempDir,
           permissionMode: 'strict',
+          workspaceId: wsA,
           workspaceRoot: tempDir,
           trustGuard,
         });
