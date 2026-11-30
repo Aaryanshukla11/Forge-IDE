@@ -81,6 +81,7 @@ export class AuditLogger {
   list(params?: {
     runId?: string;
     approvalId?: string;
+    action?: string;
     limit?: number;
     offset?: number;
   }): AuditEntry[] {
@@ -95,6 +96,11 @@ export class AuditLogger {
     if (params?.approvalId !== undefined) {
       conditions.push('approval_id = ?');
       args.push(params.approvalId);
+    }
+
+    if (params?.action !== undefined) {
+      conditions.push('action = ?');
+      args.push(params.action);
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
