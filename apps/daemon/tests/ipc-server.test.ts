@@ -16,6 +16,7 @@ import {
   DaemonIpcServer,
   handleAuthHello,
   parseStdinBootstrap,
+  PosixUdsTransport,
   verifyAuthToken,
 } from '../src/index.js';
 
@@ -234,4 +235,127 @@ describe('apps/daemon: DaemonIpcServer', () => {
       client.socket.destroy();
     }
   });
+
+  const runWin32Test = process.platform === 'win32' ? it : it.skip;
+
+  runWin32Test(
+    'creates real Win32 Named Pipe with PIPE_REJECT_REMOTE_CLIENTS and current-user-SID-only DACL',
+    async () => {
+      await server.start();
+      const sec = server.getKernelSecurityInfo();
+      expect(sec).not.toBeNull();
+      if (!sec) return;
+
+      expect(sec.firstInstanceFlagUsed).toBe(true);
+      expect(sec.rejectRemoteClients).toBe(true);
+      expect(sec.pipeFlags & 0x00000008).toBe(0x00000008);
+      expect(sec.currentUserSid).toMatch(/^S-1-/);
+      expect(sec.ownerSid).toBe(sec.currentUserSid);
+
+      // Must contain ONLY current user SID in DACL (no Everyone, Users, Authenticated Users, or Network)
+      expect(sec.daclAces).toHaveLength(1);
+      expect(sec.daclAces[0]?.sid).toBe(sec.currentUserSid);
+
+      const forbiddenTokens = [
+        ';S-1-1-0)',
+        ';S-1-5-32-545)',
+        ';S-1-5-11)',
+        ';S-1-5-2)',
+        ';WD)',
+        ';BU)',
+        ';AU)',
+        ';NU)',
+      ];
+      for (const token of forbiddenTokens) {
+        expect(sec.sddl).not.toContain(token);
+      }
+      expect(sec.sddl).toBe(`O:${sec.currentUserSid}D:P(A;;0x12019f;;;${sec.currentUserSid})`);
+    },
+  );
+
+  runWin32Test(
+    'atomically blocks pipe squatting via FILE_FLAG_FIRST_PIPE_INSTANCE when pipe name already exists',
+    async () => {
+      // Create a pre-existing squatter pipe using Node net server
+      const squatter = net.createServer();
+      await new Promise<void>((resolve, reject) => {
+        squatter.once('error', reject);
+        squatter.listen(pipePath, () => {
+          resolve();
+        });
+      });
+
+      try {
+        await expect(server.start()).rejects.toThrow(/CreateNamedPipeW failed/);
+      } finally {
+        await new Promise<void>((resolve) => {
+          squatter.close(() => {
+            resolve();
+          });
+        });
+      }
+    },
+  );
+
+  runWin32Test('rejects remote SMB/UNC pipe paths on Windows', async () => {
+    const remoteServer = new DaemonIpcServer({
+      pipePath: '\\\\remote-server\\pipe\\forge-evil',
+      authToken,
+    });
+    await expect(remoteServer.start()).rejects.toThrow(/Invalid local Windows Named Pipe path/);
+  });
+
+  runWin32Test('keeps PosixUdsTransport strictly separated and disallowed on Windows', () => {
+    expect(() => new PosixUdsTransport('/tmp/forge-test.sock')).toThrow(/not supported on Windows/);
+  });
+
+  runWin32Test(
+    'handles multiple concurrent authenticated clients and clean shutdown on Windows',
+    async () => {
+      server.registerHandler('workspace.echo', (params) => ({ ok: true, params }));
+      await server.start();
+
+      const client1 = await connectClient();
+      const client2 = await connectClient();
+
+      try {
+        for (const [idx, client] of [client1, client2].entries()) {
+          client.sendFrame({
+            jsonrpc: '2.0',
+            id: formatC2dRequestId(idx + 1),
+            method: 'auth.hello',
+            params: {
+              token: authToken,
+              clientVersion: '0.1.0',
+              clientNonce: 'abcdefabcdefabcdefabcdefabcdef12',
+            },
+          });
+          const hello = parseNdjsonFrame(await client.readFrame()) as JsonRpcSuccessResponse;
+          expect(hello.id).toBe(`c2d:${String(idx + 1)}`);
+        }
+
+        client1.sendFrame({
+          jsonrpc: '2.0',
+          id: formatC2dRequestId(10),
+          method: 'workspace.echo',
+          params: { client: 1 },
+        });
+        client2.sendFrame({
+          jsonrpc: '2.0',
+          id: formatC2dRequestId(11),
+          method: 'workspace.echo',
+          params: { client: 2 },
+        });
+
+        const resp1 = parseNdjsonFrame(await client1.readFrame()) as JsonRpcSuccessResponse;
+        const resp2 = parseNdjsonFrame(await client2.readFrame()) as JsonRpcSuccessResponse;
+
+        expect(resp1.result).toEqual({ ok: true, params: { client: 1 } });
+        expect(resp2.result).toEqual({ ok: true, params: { client: 2 } });
+      } finally {
+        client1.socket.destroy();
+        client2.socket.destroy();
+      }
+    },
+  );
 });

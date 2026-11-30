@@ -8,3 +8,6 @@ export * from './bootstrap.js';
 export * from './auth-handler.js';
 export * from './ipc-server.js';
 export * from './recovery-service.js';
+export * from './transports/ipc-transport.js';
+export * from './transports/win32-named-pipe-transport.js';
+export * from './transports/posix-uds-transport.js';
