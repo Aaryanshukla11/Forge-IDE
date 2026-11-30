@@ -5,3 +5,4 @@ export const ARCHITECTURE_LAYER = 2 as const;
 export const TARGET_PROTOCOL_VERSION = PROTOCOL_VERSION;
 
 export * from './process-tracker.js';
+export * from './win32-process-ops.js';

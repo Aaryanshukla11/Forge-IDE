@@ -1,6 +1,11 @@
 import type { TerminalSessionSummary } from '@forge/protocol';
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
+import {
+  createDefaultProcessOps,
+  type HandleTerminateOptions,
+  type ProcessOps,
+} from './win32-process-ops.js';
 
 export type TerminationState =
   | 'not_applicable'
@@ -42,55 +47,20 @@ export interface CommandExecutionRow {
   ended_at: number | null;
 }
 
-export interface OsProcessProbeFn {
-  (
-    pid: number,
-    expectedStartTimeMs?: number | null,
-  ): {
-    alive: boolean;
-    pidReused: boolean;
-  };
+export interface ProcessTerminationVerdict {
+  status: 'exited' | 'killed' | 'unconfirmed_orphan';
+  terminationState: TerminationState;
 }
-
-export interface OsProcessKillFn {
-  (pid: number, force?: boolean): boolean;
-}
-
-/**
- * Default OS process probe using standard Node.js signals.
- */
-export const defaultOsProbe: OsProcessProbeFn = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return { alive: true, pidReused: false };
-  } catch (err: unknown) {
-    const error = err as { code?: string };
-    if (error.code === 'EPERM') {
-      // Process exists but no permission
-      return { alive: true, pidReused: false };
-    }
-    return { alive: false, pidReused: false };
-  }
-};
-
-/**
- * Default OS process killer.
- */
-export const defaultOsKill: OsProcessKillFn = (pid, force = true) => {
-  try {
-    process.kill(pid, force ? 'SIGKILL' : 'SIGTERM');
-    return true;
-  } catch {
-    return false;
-  }
-};
 
 export class ProcessTracker {
+  private readonly processOps: ProcessOps;
+
   constructor(
     private readonly db: Database.Database,
-    private readonly probeFn: OsProcessProbeFn = defaultOsProbe,
-    private readonly killFn: OsProcessKillFn = defaultOsKill,
-  ) {}
+    processOps?: ProcessOps,
+  ) {
+    this.processOps = processOps ?? createDefaultProcessOps();
+  }
 
   private mapRowToSummary(row: TerminalSessionRow): TerminalSessionSummary {
     return {
@@ -105,6 +75,10 @@ export class ProcessTracker {
       createdAt: row.created_at,
       endedAt: row.ended_at,
     };
+  }
+
+  queryProcessStartTimeMs(pid: number): number | null {
+    return this.processOps.queryStartTimeMs(pid);
   }
 
   createSession(params: {
@@ -139,14 +113,29 @@ export class ProcessTracker {
     };
   }
 
-  bindProcess(sessionId: string, pid: number, processStartTimeMs: number): void {
+  bindProcess(sessionId: string, pid: number, processStartTimeMs?: number): void {
+    if (!Number.isInteger(pid) || pid <= 0) {
+      throw new Error(`Invalid PID '${String(pid)}'`);
+    }
+
+    const resolvedStartTime = processStartTimeMs ?? this.processOps.queryStartTimeMs(pid);
+    if (
+      resolvedStartTime === null ||
+      !Number.isFinite(resolvedStartTime) ||
+      resolvedStartTime <= 0
+    ) {
+      throw new Error(
+        `Cannot bind PID ${String(pid)} without valid process_start_time_ms identity`,
+      );
+    }
+
     this.db
       .prepare(
         `UPDATE terminal_sessions
          SET pid = ?, process_start_time_ms = ?
          WHERE id = ?`,
       )
-      .run(pid, processStartTimeMs, sessionId);
+      .run(pid, resolvedStartTime, sessionId);
   }
 
   getSession(sessionId: string): TerminalSessionSummary | null {
@@ -173,12 +162,109 @@ export class ProcessTracker {
   }
 
   /**
+   * Executes identity-verified, handle-bound process termination (AUD-005).
+   * Preserves (pid, process_start_time_ms), refuses PID-only kill when start time is missing,
+   * verifies identity immediately when acquiring a retained OS handle, and terminates strictly
+   * through that handle so PID reuse cannot target an unrelated process.
+   */
+  terminateTrackedProcess(
+    pid: number | null,
+    processStartTimeMs: number | null,
+    options: HandleTerminateOptions = {},
+  ): ProcessTerminationVerdict {
+    if (pid === null || !Number.isInteger(pid) || pid <= 0) {
+      return { status: 'exited', terminationState: 'not_applicable' };
+    }
+
+    // 1. Initial probe with full (pid, process_start_time_ms) identity
+    const initialProbe = this.processOps.probe(pid, processStartTimeMs);
+    if (!initialProbe.alive) {
+      return { status: 'exited', terminationState: 'terminated_unattributed' };
+    }
+    if (initialProbe.pidReused) {
+      return { status: 'exited', terminationState: 'pid_reused_detected' };
+    }
+    if (initialProbe.accessDenied) {
+      return { status: 'unconfirmed_orphan', terminationState: 'unconfirmed_orphan' };
+    }
+
+    // 2. Refuse blind PID-only termination if start-time identity was never recorded
+    if (
+      processStartTimeMs === null ||
+      !Number.isFinite(processStartTimeMs) ||
+      processStartTimeMs <= 0
+    ) {
+      return { status: 'unconfirmed_orphan', terminationState: 'unconfirmed_orphan' };
+    }
+
+    // 3. Re-verify identity immediately upon opening & retaining the process handle
+    const handleResult = this.processOps.openVerifiedHandle(pid, processStartTimeMs);
+    if (handleResult.status === 'absent') {
+      return { status: 'exited', terminationState: 'terminated_unattributed' };
+    }
+    if (handleResult.status === 'pid_reused') {
+      return { status: 'exited', terminationState: 'pid_reused_detected' };
+    }
+    if (handleResult.status === 'unconfirmed') {
+      return { status: 'unconfirmed_orphan', terminationState: 'unconfirmed_orphan' };
+    }
+
+    // 4. Terminate strictly through the retained identity-verified handle (never PID-only)
+    const { handle } = handleResult;
+    try {
+      const termRes = handle.terminate({
+        force: options.force ?? true,
+        waitTimeoutMs: options.waitTimeoutMs ?? 3000,
+      });
+
+      if (termRes.alreadyExited) {
+        return { status: 'exited', terminationState: 'terminated_unattributed' };
+      }
+
+      if (termRes.killAttempted && termRes.exitedConfirmed) {
+        return { status: 'killed', terminationState: 'forge_kill_confirmed' };
+      }
+
+      return { status: 'unconfirmed_orphan', terminationState: 'unconfirmed_orphan' };
+    } finally {
+      handle.close();
+    }
+  }
+
+  /**
+   * Probes tracked process identity without attempting termination.
+   */
+  probeTrackedProcess(
+    pid: number | null,
+    processStartTimeMs: number | null,
+  ): {
+    status: 'active' | 'exited' | 'unconfirmed_orphan';
+    terminationState: TerminationState;
+  } {
+    if (pid === null || !Number.isInteger(pid) || pid <= 0) {
+      return { status: 'exited', terminationState: 'not_applicable' };
+    }
+
+    const probe = this.processOps.probe(pid, processStartTimeMs);
+    if (!probe.alive) {
+      return { status: 'exited', terminationState: 'terminated_unattributed' };
+    }
+    if (probe.pidReused) {
+      return { status: 'exited', terminationState: 'pid_reused_detected' };
+    }
+    if (probe.accessDenied) {
+      return { status: 'unconfirmed_orphan', terminationState: 'unconfirmed_orphan' };
+    }
+    return { status: 'active', terminationState: 'not_applicable' };
+  }
+
+  /**
    * Terminates a session's process with explicit 5-way provenance classification (AUD-005).
    */
   terminateSession(
     sessionId: string,
-    options: { force?: boolean } = {},
-  ): { status: 'exited' | 'killed' | 'unconfirmed_orphan'; terminationState: TerminationState } {
+    options: HandleTerminateOptions = {},
+  ): ProcessTerminationVerdict {
     const row = this.db.prepare('SELECT * FROM terminal_sessions WHERE id = ?').get(sessionId) as
       TerminalSessionRow | undefined;
 
@@ -186,74 +272,47 @@ export class ProcessTracker {
       throw new Error(`Session not found: ${sessionId}`);
     }
 
+    const verdict = this.terminateTrackedProcess(row.pid, row.process_start_time_ms, options);
     const now = Date.now();
 
-    // If no PID associated, mark exited with not_applicable
-    if (!row.pid) {
-      this.db
-        .prepare(
-          `UPDATE terminal_sessions
-           SET status = 'exited', termination_state = 'not_applicable', ended_at = ?
-           WHERE id = ?`,
-        )
-        .run(now, sessionId);
-      return { status: 'exited', terminationState: 'not_applicable' };
-    }
-
-    // 1. Probe current status
-    const probe = this.probeFn(row.pid, row.process_start_time_ms);
-
-    if (!probe.alive) {
-      // Process already terminated without confirmed Forge kill
-      this.db
-        .prepare(
-          `UPDATE terminal_sessions
-           SET status = 'exited', termination_state = 'terminated_unattributed', ended_at = ?
-           WHERE id = ?`,
-        )
-        .run(now, sessionId);
-      return { status: 'exited', terminationState: 'terminated_unattributed' };
-    }
-
-    if (probe.pidReused) {
-      // PID reused by another OS process
-      this.db
-        .prepare(
-          `UPDATE terminal_sessions
-           SET status = 'exited', termination_state = 'pid_reused_detected', ended_at = ?
-           WHERE id = ?`,
-        )
-        .run(now, sessionId);
-      return { status: 'exited', terminationState: 'pid_reused_detected' };
-    }
-
-    // 2. Process is alive: execute kill
-    const killInitiated = this.killFn(row.pid, options.force ?? true);
-
-    // 3. Re-probe immediately
-    const postKillProbe = this.probeFn(row.pid, row.process_start_time_ms);
-
-    if (killInitiated && !postKillProbe.alive) {
-      // Forge confirmed kill
-      this.db
-        .prepare(
-          `UPDATE terminal_sessions
-           SET status = 'killed', termination_state = 'forge_kill_confirmed', ended_at = ?
-           WHERE id = ?`,
-        )
-        .run(now, sessionId);
-      return { status: 'killed', terminationState: 'forge_kill_confirmed' };
-    }
-
-    // Process is still alive or unconfirmed -> unconfirmed_orphan
     this.db
       .prepare(
         `UPDATE terminal_sessions
-         SET status = 'unconfirmed_orphan', termination_state = 'unconfirmed_orphan', ended_at = ?
+         SET status = ?, termination_state = ?, ended_at = ?
          WHERE id = ?`,
       )
-      .run(now, sessionId);
-    return { status: 'unconfirmed_orphan', terminationState: 'unconfirmed_orphan' };
+      .run(verdict.status, verdict.terminationState, now, sessionId);
+
+    return verdict;
+  }
+
+  /**
+   * Terminates an in-flight standalone command execution with identity-verified handle safety.
+   */
+  terminateCommandExecution(
+    executionId: string,
+    options: HandleTerminateOptions = {},
+  ): ProcessTerminationVerdict {
+    const row = this.db
+      .prepare('SELECT * FROM command_executions WHERE id = ?')
+      .get(executionId) as CommandExecutionRow | undefined;
+
+    if (!row) {
+      throw new Error(`Command execution not found: ${executionId}`);
+    }
+
+    const verdict = this.terminateTrackedProcess(row.pid, row.process_start_time_ms, options);
+    const now = Date.now();
+
+    this.db
+      .prepare(
+        `UPDATE command_executions
+         SET termination_state = ?, ended_at = COALESCE(ended_at, ?)
+         WHERE id = ?`,
+      )
+      .run(verdict.terminationState, now, executionId);
+
+    return verdict;
   }
 
   /**
@@ -274,7 +333,7 @@ export class ProcessTracker {
       };
     }
 
-    const probe = this.probeFn(row.pid, row.process_start_time_ms);
+    const probe = this.processOps.probe(row.pid, row.process_start_time_ms);
     const now = Date.now();
 
     if (!probe.alive) {
@@ -304,7 +363,7 @@ export class ProcessTracker {
   }
 
   /**
-   * Records a command execution record.
+   * Records a command execution record, capturing OS process_start_time_ms when pid is supplied.
    */
   recordCommandExecution(params: {
     terminalSessionId?: string | null;
@@ -317,6 +376,11 @@ export class ProcessTracker {
   }): string {
     const id = randomUUID().toLowerCase();
     const now = Date.now();
+
+    let resolvedStartTime = params.processStartTimeMs ?? null;
+    if (params.pid != null && params.pid > 0 && resolvedStartTime === null) {
+      resolvedStartTime = this.processOps.queryStartTimeMs(params.pid);
+    }
 
     this.db
       .prepare(
@@ -334,7 +398,7 @@ export class ProcessTracker {
         params.cwd,
         params.policyDecision,
         params.pid ?? null,
-        params.processStartTimeMs ?? null,
+        resolvedStartTime,
         now,
       );
 
