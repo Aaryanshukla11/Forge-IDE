@@ -1,4 +1,5 @@
 import type { MigrationDefinition } from '../types.js';
+import { workspaceMigrationV2 } from './v2.js';
 
 export const workspaceMigrationV1: MigrationDefinition = {
   version: 1,
@@ -334,4 +335,7 @@ export const workspaceMigrationV1: MigrationDefinition = {
   },
 };
 
-export const WORKSPACE_MIGRATIONS: MigrationDefinition[] = [workspaceMigrationV1];
+export const WORKSPACE_MIGRATIONS: MigrationDefinition[] = [
+  workspaceMigrationV1,
+  workspaceMigrationV2,
+];

@@ -9,5 +9,6 @@ export * from './migrations/types.js';
 export * from './migrations/runner.js';
 export * from './migrations/global/v1.js';
 export * from './migrations/workspace/v1.js';
+export * from './migrations/workspace/v2.js';
 export * from './manager.js';
 export * from './repositories/workspace-repo.js';

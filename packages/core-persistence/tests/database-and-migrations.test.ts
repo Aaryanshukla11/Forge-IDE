@@ -83,20 +83,21 @@ describe('core-persistence: Global Database Migrations', () => {
 });
 
 describe('core-persistence: Workspace Database Migrations', () => {
-  it('applies Workspace v1 schema idempotently', () => {
+  it('applies Workspace migrations idempotently', () => {
     const db = openSqliteDatabase(':memory:');
     try {
       const result1 = runMigrations(db, WORKSPACE_MIGRATIONS);
-      expect(result1.appliedCount).toBe(1);
-      expect(result1.currentVersion).toBe(1);
+      expect(result1.appliedCount).toBe(2);
+      expect(result1.currentVersion).toBe(2);
 
       const applied = getAppliedMigrations(db);
-      expect(applied).toHaveLength(1);
+      expect(applied).toHaveLength(2);
       expect(applied[0]?.name).toBe('workspace_initial_schema');
+      expect(applied[1]?.name).toBe('workspace_protected_manifest_backups');
 
       const result2 = runMigrations(db, WORKSPACE_MIGRATIONS);
       expect(result2.appliedCount).toBe(0);
-      expect(result2.currentVersion).toBe(1);
+      expect(result2.currentVersion).toBe(2);
     } finally {
       db.close();
     }

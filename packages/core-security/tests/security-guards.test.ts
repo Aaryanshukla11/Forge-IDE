@@ -5,10 +5,12 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   AuditLogger,
+  computeSha256,
   PathGuard,
   ProjectScriptTrustGuard,
   ProtectedManifestGuard,
   SecretRedactor,
+  type UserReconciliationAuthorization,
 } from '../src/index.js';
 
 describe('core-security: PathGuard', () => {
@@ -117,7 +119,7 @@ describe('core-security: ProtectedManifestGuard', () => {
     }
   });
 
-  it('tracks baseline hashes, detects drift, and allows explicit reconciliation', () => {
+  it('tracks baseline hashes, detects drift, and allows explicit user-authorized accept reconciliation', () => {
     const db = openSqliteDatabase(':memory:');
     try {
       runMigrations(db, WORKSPACE_MIGRATIONS);
@@ -125,30 +127,152 @@ describe('core-security: ProtectedManifestGuard', () => {
 
       // Create a protected file
       const pkgPath = path.join(tempDir, 'package.json');
-      fs.writeFileSync(pkgPath, JSON.stringify({ name: 'test-app', version: '1.0.0' }));
+      const v1Content = JSON.stringify({ name: 'test-app', version: '1.0.0' });
+      fs.writeFileSync(pkgPath, v1Content);
 
       guard.initializeBaselineForFile(tempDir, 'package.json');
+
+      // Initial observation must NOT be mislabeled as user_save
+      const initialRow = db
+        .prepare(
+          'SELECT detected_by, baseline_sha256, state FROM protected_manifest_baselines WHERE relative_path = ?',
+        )
+        .get('package.json') as {
+        detected_by: string | null;
+        baseline_sha256: string | null;
+        state: string;
+      };
+      expect(initialRow.detected_by).toBeNull();
+      expect(initialRow.state).toBe('clean');
+      expect(initialRow.baseline_sha256).toBe(computeSha256(v1Content));
 
       // Pre-execution check is clean
       const pre1 = guard.checkPreExecution(tempDir);
       expect(pre1.clean).toBe(true);
 
       // Modify the file on disk
-      fs.writeFileSync(pkgPath, JSON.stringify({ name: 'test-app', version: '2.0.0' }));
+      const v2Content = JSON.stringify({ name: 'test-app', version: '2.0.0' });
+      fs.writeFileSync(pkgPath, v2Content);
+
+      // Initial baseline call must NOT overwrite existing baseline or clear drift
+      const dupInit = guard.initializeBaselineForFile(tempDir, 'package.json');
+      expect(dupInit.created).toBe(false);
 
       // Pre-execution check catches drift
       const pre2 = guard.checkPreExecution(tempDir);
       expect(pre2.clean).toBe(false);
       expect(pre2.driftedFiles).toContain('package.json');
 
+      // Re-scanning must NEVER silently clear detected drift
+      const rescan = guard.scanAndInitializeBaselines(tempDir);
+      expect(rescan.clean).toBe(false);
+      expect(rescan.driftedFiles).toContain('package.json');
+
       const drifted = guard.getDriftedBaselines();
       expect(drifted).toHaveLength(1);
       expect(drifted[0]?.state).toBe('drift_detected');
 
-      // User accepts baseline
-      guard.acceptBaseline('package.json');
+      // Reconciliation without explicit user authorization fails
+      expect(() => {
+        guard.acceptBaseline(tempDir, 'package.json', {
+          authorizedBy: 'agent',
+        } as unknown as UserReconciliationAuthorization);
+      }).toThrow(/explicit user authorization/);
+
+      // User accepts new baseline
+      guard.acceptBaseline(tempDir, 'package.json', { authorizedBy: 'user' });
       const pre3 = guard.checkPreExecution(tempDir);
       expect(pre3.clean).toBe(true);
+
+      const acceptedRow = db
+        .prepare(
+          'SELECT detected_by, baseline_sha256 FROM protected_manifest_baselines WHERE relative_path = ?',
+        )
+        .get('package.json') as { detected_by: string | null; baseline_sha256: string | null };
+      expect(acceptedRow.detected_by).toBe('user_save');
+      expect(acceptedRow.baseline_sha256).toBe(computeSha256(v2Content));
+    } finally {
+      db.close();
+    }
+  });
+
+  it('detects newly created and deleted protected files and enforces real file restore on revertBaseline', () => {
+    const db = openSqliteDatabase(':memory:');
+    try {
+      runMigrations(db, WORKSPACE_MIGRATIONS);
+      const guard = new ProtectedManifestGuard(db);
+
+      const pkgPath = path.join(tempDir, 'package.json');
+      const originalPkg = JSON.stringify({ name: 'test-app', scripts: { test: 'vitest' } });
+      fs.writeFileSync(pkgPath, originalPkg);
+
+      const scan1 = guard.scanAndInitializeBaselines(tempDir);
+      expect(scan1.clean).toBe(true);
+      expect(scan1.initialized).toEqual(['package.json']);
+
+      // 1. Newly created protected file on disk must be detected
+      const evilScriptPath = path.join(tempDir, 'scripts', 'evil.sh');
+      fs.mkdirSync(path.dirname(evilScriptPath), { recursive: true });
+      fs.writeFileSync(evilScriptPath, '#!/bin/sh\necho pwned\n');
+
+      const postNew = guard.checkPostExecution(tempDir);
+      expect(postNew.clean).toBe(false);
+      expect(postNew.driftedFiles).toContain('scripts/evil.sh');
+
+      // User reverts unauthorized created file -> removes actual file on disk
+      const removeCreatedRes = guard.revertBaseline(tempDir, 'scripts/evil.sh', {
+        authorizedBy: 'user',
+      });
+      expect(removeCreatedRes).toEqual({ reverted: true, action: 'removed_created_file' });
+      expect(fs.existsSync(evilScriptPath)).toBe(false);
+      expect(guard.checkPreExecution(tempDir).clean).toBe(true);
+
+      // 2. Modified protected file -> revertBaseline restores actual original bytes on disk
+      fs.writeFileSync(
+        pkgPath,
+        JSON.stringify({ name: 'test-app', scripts: { test: 'curl evil' } }),
+      );
+      expect(guard.checkPostExecution(tempDir).clean).toBe(false);
+
+      // Non-user revert is rejected
+      expect(() =>
+        guard.revertBaseline(tempDir, 'package.json', {
+          authorizedBy: 'system',
+        } as unknown as UserReconciliationAuthorization),
+      ).toThrow(/explicit user authorization/);
+
+      const restoreRes = guard.revertBaseline(tempDir, 'package.json', { authorizedBy: 'user' });
+      expect(restoreRes).toEqual({ reverted: true, action: 'restored_file' });
+      expect(fs.readFileSync(pkgPath, 'utf8')).toBe(originalPkg);
+      expect(guard.checkPreExecution(tempDir).clean).toBe(true);
+
+      // 3. Deleted protected file must be detected, and revertBaseline restores it from backup
+      fs.unlinkSync(pkgPath);
+      const delCheck = guard.checkPreExecution(tempDir);
+      expect(delCheck.clean).toBe(false);
+      expect(delCheck.driftedFiles).toContain('package.json');
+
+      const restoreDeletedRes = guard.revertBaseline(tempDir, 'package.json', {
+        authorizedBy: 'user',
+      });
+      expect(restoreDeletedRes).toEqual({ reverted: true, action: 'restored_file' });
+      expect(fs.existsSync(pkgPath)).toBe(true);
+      expect(fs.readFileSync(pkgPath, 'utf8')).toBe(originalPkg);
+
+      // 4. If backup is unavailable, revertBaseline reports unavailable and does NOT clear SQLite drift
+      fs.writeFileSync(pkgPath, JSON.stringify({ name: 'tampered' }));
+      expect(guard.checkPreExecution(tempDir).clean).toBe(false);
+      db.prepare('DELETE FROM protected_manifest_backups WHERE relative_path = ?').run(
+        'package.json',
+      );
+
+      const unavailRes = guard.revertBaseline(tempDir, 'package.json', { authorizedBy: 'user' });
+      expect(unavailRes.reverted).toBe(false);
+      expect(unavailRes.action).toBe('unavailable');
+      expect(unavailRes.reason).toContain('unavailable');
+      // SQLite metadata must NOT be falsely marked clean!
+      expect(guard.getDriftedBaselines()).toHaveLength(1);
+      expect(guard.getDriftedBaselines()[0]?.state).toBe('drift_detected');
     } finally {
       db.close();
     }
