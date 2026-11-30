@@ -521,30 +521,23 @@ describe('apps/daemon: IPC Server Hardening Suite', () => {
     expect(conn.writtenStrings).toHaveLength(1);
   });
 
-  it('rejects all pre-auth frames (notifications, responses, malformed JSON, duplicate while authenticating) and duplicate auth.hello', async () => {
+  it('rejects all pre-auth frames (notifications, responses, malformed JSON, non-auth requests) and duplicate auth.hello', async () => {
     const transport = new MemoryTransportServer();
-    let releaseAuth!: () => void;
     const server = new DaemonIpcServer({
       pipePath: uniquePipePath('preauth-matrix'),
       authToken: AUTH_TOKEN,
       authTimeoutMs: 1000,
       transport,
-      authVerifier: () =>
-        new Promise((resolve) => {
-          releaseAuth = () => {
-            resolve({
-              success: true,
-              result: { daemonVersion: '1', protocolVersion: 1, serverProof: 'ok' },
-            });
-          };
-        }),
     });
     activeServers.push(server);
+    server.registerHandler('daemon.ping', () => ({ pong: true }));
     await server.start();
 
     const preAuthInputs = [
       `${JSON.stringify({ jsonrpc: '2.0', method: 'daemon.notify' })}\n`,
+      `${JSON.stringify({ jsonrpc: '2.0', method: CANCEL_REQUEST_METHOD, params: { id: formatC2dRequestId(1) } })}\n`,
       `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(1), result: { ok: true } })}\n`,
+      `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(1), method: 'daemon.ping' })}\n`,
       '{"broken_json": \n',
       `${JSON.stringify({ notJsonRpc: true })}\n`,
     ];
@@ -559,30 +552,7 @@ describe('apps/daemon: IPC Server Hardening Suite', () => {
       expect(err.error.code).toBe(RPC_ERROR_CODES.UNAUTHORIZED);
     }
 
-    // Frame sent mid-AUTHENTICATING must fail closed with -32001
-    const midAuthConn = new FaultInjectionConnection();
-    transport.accept(midAuthConn);
-    midAuthConn.pushIncoming(`${JSON.stringify(makeAuthHello(1))}\n`);
-    midAuthConn.pushIncoming(
-      `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(2), method: 'daemon.ping' })}\n`,
-    );
-    await flushMicrotasks();
-    expect(midAuthConn.destroyed).toBe(true);
-    const midErr = parseNdjsonFrame(midAuthConn.writtenStrings[0] ?? '') as JsonRpcErrorResponse;
-    expect(midErr.error.code).toBe(RPC_ERROR_CODES.UNAUTHORIZED);
-    releaseAuth();
-
     // Authenticated duplicate auth.hello returns -32600 without closing session
-    const syncServer = new DaemonIpcServer({
-      pipePath: uniquePipePath('dup-auth'),
-      authToken: AUTH_TOKEN,
-      transport,
-    });
-    activeServers.push(syncServer);
-    syncServer.registerHandler('daemon.ping', () => ({ pong: true }));
-    await syncServer.stop();
-    await syncServer.start();
-
     const dupConn = new FaultInjectionConnection();
     transport.accept(dupConn);
     dupConn.pushIncoming(`${JSON.stringify(makeAuthHello(1))}\n`);
@@ -598,6 +568,206 @@ describe('apps/daemon: IPC Server Hardening Suite', () => {
     expect(dupResp.error.code).toBe(RPC_ERROR_CODES.INVALID_REQUEST);
     const pingResp = parseNdjsonFrame(dupConn.writtenStrings[2] ?? '') as JsonRpcSuccessResponse;
     expect(pingResp.result).toEqual({ pong: true });
+  });
+
+  it('FIX 1: buffers pipelined frames in one chunk and separate chunks during async AUTHENTICATING, preserving strict FIFO execution after auth', async () => {
+    const transport = new MemoryTransportServer();
+    const pendingAuthResolvers: Array<() => void> = [];
+    const server = new DaemonIpcServer({
+      pipePath: uniquePipePath('auth-pipelining-ok'),
+      authToken: AUTH_TOKEN,
+      authTimeoutMs: 2000,
+      transport,
+      authVerifier: () =>
+        new Promise((resolve) => {
+          pendingAuthResolvers.push(() => {
+            resolve({
+              success: true,
+              result: { daemonVersion: '1', protocolVersion: 1, serverProof: 'async-proof' },
+            });
+          });
+        }),
+    });
+    activeServers.push(server);
+
+    const execLog: string[] = [];
+    let releaseSlow!: () => void;
+    server.registerHandler('daemon.slow', () => {
+      execLog.push('slow:start');
+      return new Promise((resolve) => {
+        releaseSlow = () => {
+          execLog.push('slow:end');
+          resolve({ done: 'slow' });
+        };
+      });
+    });
+    server.registerHandler('daemon.ping', (params) => {
+      execLog.push('ping');
+      return { pong: true, params };
+    });
+
+    await server.start();
+
+    // Case 1: auth.hello + daemon.slow + daemon.ping + duplicate auth.hello all in ONE chunk
+    const singleChunkConn = new FaultInjectionConnection();
+    transport.accept(singleChunkConn);
+    singleChunkConn.pushIncoming(
+      `${JSON.stringify(makeAuthHello(1))}\n` +
+        `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(2), method: 'daemon.slow' })}\n` +
+        `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(3), method: 'daemon.ping', params: { seq: 1 } })}\n` +
+        `${JSON.stringify(makeAuthHello(4))}\n`,
+    );
+    await flushMicrotasks();
+
+    // Zero RPCs executed and zero frames sent while still AUTHENTICATING
+    expect(execLog).toEqual([]);
+    expect(singleChunkConn.writtenStrings).toHaveLength(0);
+
+    // Resolve async auth #1
+    pendingAuthResolvers.shift()?.();
+    await flushMicrotasks();
+
+    // Auth response + duplicate auth error sent immediately; slow started serially while ping waits
+    expect(execLog).toEqual(['slow:start']);
+    expect(singleChunkConn.writtenStrings).toHaveLength(2);
+    const authOk1 = parseNdjsonFrame(
+      singleChunkConn.writtenStrings[0] ?? '',
+    ) as JsonRpcSuccessResponse;
+    expect(authOk1.id).toBe(formatC2dRequestId(1));
+    const dupErr = parseNdjsonFrame(
+      singleChunkConn.writtenStrings[1] ?? '',
+    ) as JsonRpcErrorResponse;
+    expect(dupErr.id).toBe(formatC2dRequestId(4));
+    expect(dupErr.error.code).toBe(RPC_ERROR_CODES.INVALID_REQUEST);
+
+    releaseSlow();
+    await flushMicrotasks();
+
+    expect(execLog).toEqual(['slow:start', 'slow:end', 'ping']);
+    expect(singleChunkConn.writtenStrings).toHaveLength(4);
+    const slowResp = parseNdjsonFrame(
+      singleChunkConn.writtenStrings[2] ?? '',
+    ) as JsonRpcSuccessResponse;
+    expect(slowResp.id).toBe(formatC2dRequestId(2));
+    const pingResp1 = parseNdjsonFrame(
+      singleChunkConn.writtenStrings[3] ?? '',
+    ) as JsonRpcSuccessResponse;
+    expect(pingResp1.id).toBe(formatC2dRequestId(3));
+    expect(pingResp1.result).toEqual({ pong: true, params: { seq: 1 } });
+
+    // Case 2: auth.hello and daemon.ping sent in SEPARATE chunks while auth is pending
+    execLog.length = 0;
+    const splitChunkConn = new FaultInjectionConnection();
+    transport.accept(splitChunkConn);
+    splitChunkConn.pushIncoming(`${JSON.stringify(makeAuthHello(10))}\n`);
+    await flushMicrotasks();
+    splitChunkConn.pushIncoming(
+      `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(11), method: 'daemon.ping', params: { split: true } })}\n`,
+    );
+    await flushMicrotasks();
+
+    expect(execLog).toEqual([]);
+    expect(splitChunkConn.writtenStrings).toHaveLength(0);
+
+    pendingAuthResolvers.shift()?.();
+    await flushMicrotasks();
+
+    expect(execLog).toEqual(['ping']);
+    expect(splitChunkConn.writtenStrings).toHaveLength(2);
+    expect(
+      (parseNdjsonFrame(splitChunkConn.writtenStrings[0] ?? '') as JsonRpcSuccessResponse).id,
+    ).toBe(formatC2dRequestId(10));
+    expect(
+      (parseNdjsonFrame(splitChunkConn.writtenStrings[1] ?? '') as JsonRpcSuccessResponse).id,
+    ).toBe(formatC2dRequestId(11));
+  });
+
+  it('FIX 1: discards buffered frames and closes on failed auth, auth timeout, and queue overflow during auth', async () => {
+    const transport = new MemoryTransportServer();
+    let mode: 'fail' | 'hang' = 'fail';
+    let failAuth!: () => void;
+
+    const server = new DaemonIpcServer({
+      pipePath: uniquePipePath('auth-pipelining-fail'),
+      authToken: AUTH_TOKEN,
+      authTimeoutMs: 50,
+      maxPendingRequestsPerConnection: 3,
+      maxInboundQueueBytes: 512,
+      transport,
+      authVerifier: () =>
+        new Promise((resolve) => {
+          if (mode === 'fail') {
+            failAuth = () => {
+              resolve({ success: false, reason: 'Bad pipelined token' });
+            };
+          }
+          // when mode === 'hang', intentionally never resolve
+        }),
+    });
+    activeServers.push(server);
+
+    let executedCount = 0;
+    server.registerHandler('daemon.ping', () => {
+      executedCount += 1;
+      return { ok: true };
+    });
+
+    await server.start();
+
+    // Case 3: Failed authentication with buffered RPC + notification
+    mode = 'fail';
+    const failConn = new FaultInjectionConnection();
+    transport.accept(failConn);
+    failConn.pushIncoming(
+      `${JSON.stringify(makeAuthHello(1))}\n` +
+        `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(2), method: 'daemon.ping' })}\n` +
+        `${JSON.stringify({ jsonrpc: '2.0', method: 'daemon.notify' })}\n`,
+    );
+    failAuth();
+    await flushMicrotasks();
+
+    expect(executedCount).toBe(0);
+    expect(failConn.destroyed).toBe(true);
+    expect(failConn.writtenStrings).toHaveLength(1);
+    const failResp = parseNdjsonFrame(failConn.writtenStrings[0] ?? '') as JsonRpcErrorResponse;
+    expect(failResp.error.code).toBe(RPC_ERROR_CODES.UNAUTHORIZED);
+
+    // Case 4: Authentication timeout with buffered RPC
+    mode = 'hang';
+    const timeoutConn = new FaultInjectionConnection();
+    transport.accept(timeoutConn);
+    timeoutConn.pushIncoming(
+      `${JSON.stringify(makeAuthHello(1))}\n` +
+        `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(2), method: 'daemon.ping' })}\n`,
+    );
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 90);
+    });
+
+    expect(executedCount).toBe(0);
+    expect(timeoutConn.destroyed).toBe(true);
+    expect(timeoutConn.writtenStrings).toHaveLength(1);
+    const toResp = parseNdjsonFrame(timeoutConn.writtenStrings[0] ?? '') as JsonRpcErrorResponse;
+    expect(toResp.error.code).toBe(RPC_ERROR_CODES.UNAUTHORIZED);
+
+    // Case 5: Queue overflow during authentication (exceeds maxPendingRequestsPerConnection=3)
+    const overflowConn = new FaultInjectionConnection();
+    transport.accept(overflowConn);
+    overflowConn.pushIncoming(
+      `${JSON.stringify(makeAuthHello(1))}\n` +
+        `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(2), method: 'daemon.ping' })}\n` +
+        `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(3), method: 'daemon.ping' })}\n` +
+        `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(4), method: 'daemon.ping' })}\n` +
+        `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(5), method: 'daemon.ping' })}\n`,
+    );
+    await flushMicrotasks();
+
+    expect(executedCount).toBe(0);
+    expect(overflowConn.destroyed).toBe(true);
+    expect(overflowConn.writtenStrings).toHaveLength(1);
+    const ovResp = parseNdjsonFrame(overflowConn.writtenStrings[0] ?? '') as JsonRpcErrorResponse;
+    expect(ovResp.error.code).toBe(RPC_ERROR_CODES.IPC_BACKPRESSURE_OVERFLOW);
+    expect(server.getInFlightCount()).toBe(0);
   });
 
   it('enforces per-connection serial execution without cross-connection head-of-line blocking', async () => {
@@ -1295,6 +1465,233 @@ describe('apps/daemon: IPC Server Hardening Suite', () => {
 
       const okResp = parseNdjsonFrame(await goodClient.readFrame()) as JsonRpcSuccessResponse;
       expect(okResp.result).toEqual({ icon: '🔥🚀' });
+    },
+  );
+
+  it('FIX 2: counts transport-submitted unacked writes toward P0-RESP 128-slot cap, enforces reservedBytes/emergencyMaxBytes, and releases accounting once', async () => {
+    // 1. Delayed acknowledgements cannot bypass the 128-slot limit even when JS queue is empty
+    const slotConn = new FaultInjectionConnection();
+    slotConn.autoAckWrites = false;
+    slotConn.backpressuredOnWrite = false; // Every write hands straight to transport immediately
+
+    const slotFatals: ProtocolError[] = [];
+    const slotQueue = new BoundedOutboundQueue(slotConn, {
+      // default reservedSlots = 128, reservedBytes = 16 MiB, emergencyMaxBytes = 32 MiB
+      writeStallTimeoutMs: 5000,
+      onFatalError: (err) => {
+        slotFatals.push(err);
+      },
+    });
+    expect(slotQueue.reservedSlots).toBe(128);
+    expect(slotQueue.reservedBytes).toBe(16 * 1024 * 1024);
+    expect(slotQueue.emergencyMaxBytes).toBe(32 * 1024 * 1024);
+
+    const smallFrame = '{"jsonrpc":"2.0","id":"c2d:1","result":true}\n';
+    const settleCounts = new Array<number>(129).fill(0);
+    const settledErrs: Array<ProtocolError | undefined> = new Array<ProtocolError | undefined>(129);
+
+    for (let i = 0; i < 128; i += 1) {
+      const ok = slotQueue.tryEnqueue(smallFrame, (err) => {
+        settleCounts[i] = (settleCounts[i] ?? 0) + 1;
+        settledErrs[i] = err;
+      });
+      expect(ok).toBe(true);
+    }
+
+    const midMetrics = slotQueue.getMetrics();
+    expect(midMetrics.jsQueuedSlots).toBe(0);
+    expect(midMetrics.submittedUnackedSlots).toBe(128);
+    expect(midMetrics.totalOutstandingSlots).toBe(128);
+    expect(midMetrics.emergencyHeadroomActive).toBe(false);
+
+    // Ack 1 write -> frees 1 slot -> admitting 1 more succeeds without overflow
+    slotConn.flushManualWrite(true);
+    await flushMicrotasks();
+    expect(settleCounts[0]).toBe(1);
+    expect(settledErrs[0]).toBeUndefined();
+    expect(slotQueue.getMetrics().totalOutstandingSlots).toBe(127);
+
+    expect(
+      slotQueue.tryEnqueue(smallFrame, (err) => {
+        settleCounts[0] = (settleCounts[0] ?? 0) + 1; // reuse idx 0 tracker after initial ack
+        settledErrs[0] = err;
+      }),
+    ).toBe(true);
+    expect(slotQueue.getMetrics().totalOutstandingSlots).toBe(128);
+
+    // 129th concurrent unacked frame MUST breach 128-slot cap with -32007 and settle everything ONCE
+    const rejected129 = slotQueue.tryEnqueue(smallFrame, (err) => {
+      settleCounts[128] = (settleCounts[128] ?? 0) + 1;
+      settledErrs[128] = err;
+    });
+    expect(rejected129).toBe(false);
+    expect(slotFatals).toHaveLength(1);
+    expect(slotFatals[0]?.code).toBe(RPC_ERROR_CODES.IPC_CONNECTION_CLOSED);
+    expect(slotQueue.getMetrics().totalOutstandingSlots).toBe(0);
+    expect(settleCounts[128]).toBe(1);
+    expect(settledErrs[128]?.code).toBe(RPC_ERROR_CODES.IPC_CONNECTION_CLOSED);
+
+    // Late duplicate transport acks or subsequent dispose must NEVER double-fire settled callbacks
+    slotConn.flushManualWrite(true);
+    slotConn.destroy();
+    slotQueue.dispose('redundant dispose');
+    await flushMicrotasks();
+    expect(settleCounts[128]).toBe(1);
+    for (let i = 1; i < 128; i += 1) {
+      expect(settleCounts[i]).toBe(1);
+      expect(settledErrs[i]?.code).toBe(RPC_ERROR_CODES.IPC_CONNECTION_CLOSED);
+    }
+
+    // 2. reservedBytes triggers inbound pressure pause without dropping P0-RESP up to emergencyMaxBytes
+    const headroomTransitions: boolean[] = [];
+    const pressureConn = new FaultInjectionConnection();
+    pressureConn.autoAckWrites = false;
+    pressureConn.backpressuredOnWrite = false;
+    const pressureFatals: ProtocolError[] = [];
+    const pressureQueue = new BoundedOutboundQueue(pressureConn, {
+      reservedSlots: 16,
+      reservedBytes: 128,
+      emergencyMaxBytes: 256,
+      writeStallTimeoutMs: 5000,
+      onEmergencyHeadroomChange: (active) => {
+        headroomTransitions.push(active);
+      },
+      onFatalError: (err) => {
+        pressureFatals.push(err);
+        pressureConn.destroy();
+      },
+    });
+
+    const f80 = 'A'.repeat(79) + '\n'; // 80 bytes
+    expect(pressureQueue.tryEnqueue(f80)).toBe(true); // 80 <= 128
+    expect(pressureQueue.getMetrics().emergencyHeadroomActive).toBe(false);
+    expect(headroomTransitions).toEqual([]);
+
+    expect(pressureQueue.tryEnqueue(f80)).toBe(true); // 160 in (128, 256] emergency headroom
+    expect(pressureQueue.getMetrics().emergencyHeadroomActive).toBe(true);
+    expect(headroomTransitions).toEqual([true]);
+
+    // Ack first 80B -> total drops to 80 <= 128 -> exits emergency headroom cleanly
+    pressureConn.flushManualWrite(true);
+    await flushMicrotasks();
+    expect(pressureQueue.getMetrics().emergencyHeadroomActive).toBe(false);
+    expect(headroomTransitions).toEqual([true, false]);
+
+    // Pushing > 256 emergencyMaxBytes triggers -32007 fatal overflow and cleans up
+    expect(pressureQueue.tryEnqueue('B'.repeat(179) + '\n')).toBe(false); // 80 + 180 = 260 > 256
+    expect(pressureFatals).toHaveLength(1);
+    expect(pressureFatals[0]?.code).toBe(RPC_ERROR_CODES.IPC_CONNECTION_CLOSED);
+    expect(pressureQueue.getMetrics().totalBufferedBytes).toBe(0);
+    expect(pressureQueue.getMetrics().totalOutstandingSlots).toBe(0);
+  });
+
+  it('FIX 2: outbound reservedBytes triggers ConnectionSession pause/resume and server.stop releases submitted accounting', async () => {
+    const transport = new MemoryTransportServer();
+    const server = new DaemonIpcServer({
+      pipePath: uniquePipePath('session-outbound-reserved'),
+      authToken: AUTH_TOKEN,
+      outboundQueueOptions: {
+        reservedSlots: 16,
+        reservedBytes: 256,
+        emergencyMaxBytes: 1024,
+        writeStallTimeoutMs: 5000,
+      },
+      transport,
+    });
+    activeServers.push(server);
+    server.registerHandler('big', () => ({ pad: 'X'.repeat(240) }));
+    await server.start();
+
+    const conn = new FaultInjectionConnection();
+    conn.autoAckWrites = false;
+    transport.accept(conn);
+
+    conn.pushIncoming(`${JSON.stringify(makeAuthHello(1))}\n`);
+    await flushMicrotasks();
+    conn.flushManualWrite(true); // ack auth response
+    await flushMicrotasks();
+
+    // Trigger one big response (> 150 reservedBytes when combined or single)
+    conn.pushIncoming(
+      `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(2), method: 'big' })}\n`,
+    );
+    await flushMicrotasks();
+
+    expect(conn.readPaused).toBe(true);
+    expect(conn.pauseCount).toBe(1);
+    const snapBeforeDrain = server.getSessionSnapshots()[0];
+    expect(snapBeforeDrain?.outbound.emergencyHeadroomActive).toBe(true);
+    expect(snapBeforeDrain?.outbound.totalOutstandingSlots).toBe(1);
+
+    // Ack response -> exits emergency headroom & resumes inbound reads
+    conn.flushManualWrite(true);
+    await flushMicrotasks();
+    expect(conn.readPaused).toBe(false);
+    expect(conn.resumeCount).toBe(1);
+
+    // Queue another unacked response and verify clean shutdown release
+    conn.pushIncoming(
+      `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(3), method: 'big' })}\n`,
+    );
+    await flushMicrotasks();
+    expect(server.getSessionSnapshots()[0]?.outbound.totalOutstandingSlots).toBe(1);
+
+    await server.stop();
+    expect(server.getConnectionCount()).toBe(0);
+    expect(server.getInFlightCount()).toBe(0);
+  });
+
+  runWin32Test(
+    'FIX 1 (real Windows Named Pipe): pipelined auth.hello + RPC frames in single write with async verifier succeed in order',
+    async () => {
+      const pipePath = uniquePipePath('win32-auth-pipeline');
+      let releaseAuth!: () => void;
+      const server = new DaemonIpcServer({
+        pipePath,
+        authToken: AUTH_TOKEN,
+        authTimeoutMs: 2000,
+        authVerifier: () =>
+          new Promise((resolve) => {
+            releaseAuth = () => {
+              resolve({
+                success: true,
+                result: { daemonVersion: '1', protocolVersion: 1, serverProof: 'win32-pipelined' },
+              });
+            };
+          }),
+      });
+      activeServers.push(server);
+
+      const order: string[] = [];
+      server.registerHandler('echo.pipeline', (params) => {
+        order.push(String((params as { step: number }).step));
+        return params;
+      });
+      await server.start();
+
+      const client = await connectSocketClient(pipePath);
+      activeSockets.push(client.socket);
+
+      client.sendRaw(
+        `${JSON.stringify(makeAuthHello(1))}\n` +
+          `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(2), method: 'echo.pipeline', params: { step: 1 } })}\n` +
+          `${JSON.stringify({ jsonrpc: '2.0', id: formatC2dRequestId(3), method: 'echo.pipeline', params: { step: 2 } })}\n`,
+      );
+
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 40);
+      });
+      expect(order).toEqual([]);
+
+      releaseAuth();
+
+      const r1 = parseNdjsonFrame(await client.readFrame()) as JsonRpcSuccessResponse;
+      const r2 = parseNdjsonFrame(await client.readFrame()) as JsonRpcSuccessResponse;
+      const r3 = parseNdjsonFrame(await client.readFrame()) as JsonRpcSuccessResponse;
+      expect(r1.id).toBe(formatC2dRequestId(1));
+      expect(r2.id).toBe(formatC2dRequestId(2));
+      expect(r3.id).toBe(formatC2dRequestId(3));
+      expect(order).toEqual(['1', '2']);
     },
   );
 });

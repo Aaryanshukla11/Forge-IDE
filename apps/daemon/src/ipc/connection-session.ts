@@ -64,6 +64,11 @@ interface QueuedRequestTask {
   cancelled: boolean;
 }
 
+interface PendingAuthFrame {
+  rawLine: string;
+  byteLength: number;
+}
+
 const DEFAULT_MAX_PENDING_PER_CONNECTION = 64;
 const DEFAULT_MAX_INBOUND_QUEUE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_SHUTDOWN_GRACE_MS = 250;
@@ -90,6 +95,8 @@ export class ConnectionSession {
 
   private readonly framer: NdjsonByteFramer;
   private readonly outboundQueue: BoundedOutboundQueue;
+  private readonly pendingAuthFrames: PendingAuthFrame[] = [];
+  private pendingAuthBytes = 0;
   private readonly inboundQueue: QueuedRequestTask[] = [];
   private inboundQueuedBytes = 0;
   private inboundReadPaused = false;
@@ -117,6 +124,9 @@ export class ConnectionSession {
 
     this.outboundQueue = new BoundedOutboundQueue(conn, {
       ...options.outboundQueueOptions,
+      onEmergencyHeadroomChange: () => {
+        this.syncInboundReadFlowControl();
+      },
       onFatalError: (err) => {
         this.handleOutboundFatalError(err);
       },
@@ -150,8 +160,8 @@ export class ConnectionSession {
 
   getInboundStats(): { queuedRequests: number; queuedBytes: number; readPaused: boolean } {
     return {
-      queuedRequests: this.inboundQueue.length,
-      queuedBytes: this.inboundQueuedBytes,
+      queuedRequests: this.inboundQueue.length + this.pendingAuthFrames.length,
+      queuedBytes: this.inboundQueuedBytes + this.pendingAuthBytes,
       readPaused: this.inboundReadPaused,
     };
   }
@@ -166,6 +176,7 @@ export class ConnectionSession {
     }
     this.clearAuthTimer();
     this.framer.dispose();
+    this.discardPendingAuthFrames();
     this.releaseQueuedTasks();
 
     if (this.activeTask) {
@@ -260,6 +271,7 @@ export class ConnectionSession {
     }
     this.clearAuthTimer();
     this.framer.dispose();
+    this.discardPendingAuthFrames();
     this.releaseQueuedTasks();
 
     if (this.activeTask) {
@@ -282,6 +294,7 @@ export class ConnectionSession {
     this.state = 'CLOSING';
     this.clearAuthTimer();
     this.framer.dispose();
+    this.discardPendingAuthFrames();
     this.releaseQueuedTasks();
 
     if (this.activeTask) {
@@ -318,11 +331,16 @@ export class ConnectionSession {
       return;
     }
 
-    let envelope: JsonRpcEnvelope;
-    try {
-      envelope = parseNdjsonFrame(rawLine, this.maxFrameBytes);
-    } catch (err: unknown) {
-      if (!this.isAuthenticated()) {
+    if (this.state === 'AUTHENTICATING') {
+      this.bufferFrameDuringAuth(rawLine, byteLength);
+      return;
+    }
+
+    if (this.state === 'AWAITING_AUTH') {
+      let envelope: JsonRpcEnvelope;
+      try {
+        envelope = parseNdjsonFrame(rawLine, this.maxFrameBytes);
+      } catch (err: unknown) {
         const reason = err instanceof Error ? err.message : 'Malformed pre-auth NDJSON frame';
         void this.closeWithErrorResponse(
           null,
@@ -331,29 +349,45 @@ export class ConnectionSession {
         return;
       }
 
-      const errorPayload = serializeProtocolError(null, err);
-      this.enqueueFrameSafe(errorPayload);
-      return;
-    }
-
-    if (this.state === 'AWAITING_AUTH') {
       this.handleAwaitingAuthEnvelope(envelope);
       return;
     }
 
-    if (this.state === 'AUTHENTICATING') {
-      const rejectId = 'id' in envelope ? envelope.id : null;
+    this.handleAuthenticatedRawFrame(rawLine, byteLength);
+  }
+
+  private bufferFrameDuringAuth(rawLine: string, byteLength: number): void {
+    const projectedCount = this.pendingAuthFrames.length + 1;
+    const projectedBytes = this.pendingAuthBytes + byteLength;
+    if (
+      projectedCount > this.maxPendingRequestsPerConnection ||
+      projectedBytes > this.maxInboundQueueBytes
+    ) {
       void this.closeWithErrorResponse(
-        rejectId,
+        null,
         new ProtocolError(
-          RPC_ERROR_CODES.UNAUTHORIZED,
-          'Connection is still authenticating; additional frames are rejected before auth.hello completes',
+          RPC_ERROR_CODES.IPC_BACKPRESSURE_OVERFLOW,
+          'Connection inbound request queue limit exceeded during authentication',
         ),
       );
       return;
     }
 
-    // AUTHENTICATED dispatch
+    this.pendingAuthFrames.push({ rawLine, byteLength });
+    this.pendingAuthBytes += byteLength;
+    this.syncInboundReadFlowControl();
+  }
+
+  private handleAuthenticatedRawFrame(rawLine: string, byteLength: number): void {
+    let envelope: JsonRpcEnvelope;
+    try {
+      envelope = parseNdjsonFrame(rawLine, this.maxFrameBytes);
+    } catch (err: unknown) {
+      const errorPayload = serializeProtocolError(null, err);
+      this.enqueueFrameSafe(errorPayload);
+      return;
+    }
+
     if (!('method' in envelope)) {
       // Unsolicited response envelopes are ignored on daemon server inbound channel.
       return;
@@ -455,6 +489,7 @@ export class ConnectionSession {
     authResult: AuthVerificationOutcome,
   ): void {
     if (this.state !== 'AUTHENTICATING') {
+      this.discardPendingAuthFrames();
       return;
     }
 
@@ -467,6 +502,17 @@ export class ConnectionSession {
         result: authResult.result,
       };
       this.enqueueFrameSafe(successResp);
+
+      const buffered = this.pendingAuthFrames.splice(0);
+      this.pendingAuthBytes = 0;
+      this.syncInboundReadFlowControl();
+
+      for (const frame of buffered) {
+        if (this.isTerminalState()) {
+          break;
+        }
+        this.handleAuthenticatedRawFrame(frame.rawLine, frame.byteLength);
+      }
       return;
     }
 
@@ -512,7 +558,7 @@ export class ConnectionSession {
           new ProtocolError(RPC_ERROR_CODES.REQUEST_CANCELLED, 'Request cancelled'),
         );
         removed.grant.release();
-        this.maybeResumeInboundReads();
+        this.syncInboundReadFlowControl();
         this.enqueueFrameSafe(
           serializeProtocolError(
             removed.id,
@@ -583,29 +629,40 @@ export class ConnectionSession {
 
     this.inboundQueue.push(task);
     this.inboundQueuedBytes += frameByteLength;
-    this.maybePauseInboundReads();
+    this.syncInboundReadFlowControl();
     this.pumpInboundQueue();
   }
 
-  private maybePauseInboundReads(): void {
-    if (this.inboundReadPaused || this.isTerminalState()) {
+  private syncInboundReadFlowControl(): void {
+    if (this.isTerminalState()) {
       return;
     }
+
+    const totalPendingCount = this.inboundQueue.length + this.pendingAuthFrames.length;
+    const totalPendingBytes = this.inboundQueuedBytes + this.pendingAuthBytes;
     const highWaterCount = Math.max(2, Math.floor(this.maxPendingRequestsPerConnection * 0.75));
     const highWaterBytes = Math.max(1024, Math.floor(this.maxInboundQueueBytes * 0.75));
-    if (this.inboundQueue.length >= highWaterCount || this.inboundQueuedBytes >= highWaterBytes) {
-      this.inboundReadPaused = true;
-      this.conn.pause?.();
-    }
-  }
-
-  private maybeResumeInboundReads(): void {
-    if (!this.inboundReadPaused || this.isTerminalState()) {
-      return;
-    }
     const lowWaterCount = Math.max(1, Math.floor(this.maxPendingRequestsPerConnection * 0.25));
     const lowWaterBytes = Math.max(512, Math.floor(this.maxInboundQueueBytes * 0.25));
-    if (this.inboundQueue.length <= lowWaterCount && this.inboundQueuedBytes <= lowWaterBytes) {
+    const outboundEmergency = this.outboundQueue.isInEmergencyHeadroom();
+
+    if (!this.inboundReadPaused) {
+      if (
+        outboundEmergency ||
+        totalPendingCount >= highWaterCount ||
+        totalPendingBytes >= highWaterBytes
+      ) {
+        this.inboundReadPaused = true;
+        this.conn.pause?.();
+      }
+      return;
+    }
+
+    if (
+      !outboundEmergency &&
+      totalPendingCount <= lowWaterCount &&
+      totalPendingBytes <= lowWaterBytes
+    ) {
       this.inboundReadPaused = false;
       this.conn.resume?.();
     }
@@ -633,7 +690,7 @@ export class ConnectionSession {
       }
 
       this.inboundQueuedBytes = Math.max(0, this.inboundQueuedBytes - task.frameByteLength);
-      this.maybeResumeInboundReads();
+      this.syncInboundReadFlowControl();
       this.activeTask = task;
 
       try {
@@ -766,6 +823,7 @@ export class ConnectionSession {
     this.state = 'CLOSING';
     this.clearAuthTimer();
     this.framer.dispose();
+    this.discardPendingAuthFrames();
     this.releaseQueuedTasks();
 
     if (this.activeTask) {
@@ -791,6 +849,11 @@ export class ConnectionSession {
 
     await this.outboundQueue.closeWithError(serialized);
     this.finalizeClosedState();
+  }
+
+  private discardPendingAuthFrames(): void {
+    this.pendingAuthFrames.length = 0;
+    this.pendingAuthBytes = 0;
   }
 
   private releaseQueuedTasks(): void {
