@@ -1,5 +1,10 @@
 import type { AuditLogger } from '@forge/core-security';
-import type { TerminationState } from '@forge/core-terminal';
+import {
+  createDefaultProcessOps,
+  ProcessTracker,
+  type ProcessOps,
+  type TerminationState,
+} from '@forge/core-terminal';
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 
@@ -21,35 +26,35 @@ export interface OsCleanupTargetSummary {
   verdict: TerminationState;
 }
 
-export interface OsProbeKillDelegate {
-  probe(
-    pid: number,
-    expectedStartTimeMs?: number | null,
-  ): {
-    alive: boolean;
-    pidReused: boolean;
-  };
-  kill(pid: number): boolean;
-}
+export type BrowserCloseDelegate = (
+  sessionId: string,
+  driverType: string,
+) => Promise<boolean> | boolean;
 
 export class RecoveryService {
+  private readonly processOps: ProcessOps;
+
   constructor(
     private readonly db: Database.Database,
     private readonly auditLogger?: AuditLogger,
-    private readonly osDelegate?: OsProbeKillDelegate,
-  ) {}
+    processOps?: ProcessOps,
+    private readonly browserCloseDelegate?: BrowserCloseDelegate,
+  ) {
+    this.processOps = processOps ?? createDefaultProcessOps();
+  }
 
   /**
    * Executes multi-stage crash recovery for a workspace (AUD-005).
    * Strictly separates external OS probing/cleanup from SQLite immediate transactions.
-   * Completely idempotent and resumeable across repeated daemon crashes.
+   * Tracks terminal_sessions, command_executions, and browser_sessions independently
+   * using handle-bound (pid, process_start_time_ms) verification and never fabricates
+   * safe termination without evidence.
    */
   async runRecovery(bootToken: string = randomUUID()): Promise<{
     recovered: boolean;
     recoveryRunId?: string;
     hasUnconfirmedOrphans: boolean;
   }> {
-    await Promise.resolve();
     // ---------------------------------------------------------
     // Stage 0: Discovery / Reentrant Resume
     // ---------------------------------------------------------
@@ -65,7 +70,6 @@ export class RecoveryService {
     const now = Date.now();
 
     if (!recoveryRow) {
-      // Check if there is any stale state requiring recovery
       const staleRuns = this.db
         .prepare(
           `SELECT COUNT(*) as count FROM agent_runs
@@ -87,13 +91,31 @@ export class RecoveryService {
         )
         .get() as { count: number };
 
-      const needsRecovery = staleRuns.count > 0 || staleTools.count > 0 || staleSessions.count > 0;
+      const staleCommands = this.db
+        .prepare(
+          `SELECT COUNT(*) as count FROM command_executions
+           WHERE ended_at IS NULL`,
+        )
+        .get() as { count: number };
+
+      const staleBrowsers = this.db
+        .prepare(
+          `SELECT COUNT(*) as count FROM browser_sessions
+           WHERE status = 'active'`,
+        )
+        .get() as { count: number };
+
+      const needsRecovery =
+        staleRuns.count > 0 ||
+        staleTools.count > 0 ||
+        staleSessions.count > 0 ||
+        staleCommands.count > 0 ||
+        staleBrowsers.count > 0;
 
       if (!needsRecovery) {
         return { recovered: false, hasUnconfirmedOrphans: false };
       }
 
-      // Create new recovery run starting at Stage 1
       const newId = randomUUID().toLowerCase();
       this.db
         .prepare(
@@ -108,7 +130,6 @@ export class RecoveryService {
         .prepare('SELECT * FROM daemon_recovery_runs WHERE id = ?')
         .get(newId) as RecoveryRunRow;
     } else {
-      // Resume existing incomplete recovery run
       this.db
         .prepare(
           `UPDATE daemon_recovery_runs
@@ -121,9 +142,32 @@ export class RecoveryService {
     const recoveryId = recoveryRow.id;
 
     // ---------------------------------------------------------
-    // Stage 1: External OS process probing/cleanup outside SQLite lock
+    // Stage 1: External OS Process Probing & Cleanup Outside SQLite Lock
     // ---------------------------------------------------------
     if (recoveryRow.stage === 'os_probe_pending') {
+      const tracker = new ProcessTracker(this.db, this.processOps);
+      const probedIdentities = new Map<string, TerminationState>();
+      const cleanupSummaries: Record<string, OsCleanupTargetSummary> = {};
+
+      const resolveProcessVerdict = (
+        pid: number | null,
+        startTimeMs: number | null,
+        missingPidVerdict: TerminationState,
+      ): TerminationState => {
+        if (pid === null || !Number.isInteger(pid) || pid <= 0) {
+          return missingPidVerdict;
+        }
+        const identityKey = `${String(pid)}:${startTimeMs === null ? 'null' : String(startTimeMs)}`;
+        const cached = probedIdentities.get(identityKey);
+        if (cached !== undefined) {
+          return cached;
+        }
+        const verdict = tracker.terminateTrackedProcess(pid, startTimeMs).terminationState;
+        probedIdentities.set(identityKey, verdict);
+        return verdict;
+      };
+
+      // 1A. Active terminal sessions
       const openSessions = this.db
         .prepare(
           `SELECT id, pid, process_start_time_ms FROM terminal_sessions
@@ -131,38 +175,68 @@ export class RecoveryService {
         )
         .all() as Array<{ id: string; pid: number | null; process_start_time_ms: number | null }>;
 
-      const cleanupSummaries: Record<string, OsCleanupTargetSummary> = {};
-
       for (const session of openSessions) {
-        let verdict: TerminationState = 'not_applicable';
-
-        if (session.pid) {
-          if (this.osDelegate) {
-            const probe = this.osDelegate.probe(session.pid, session.process_start_time_ms);
-            if (!probe.alive) {
-              verdict = 'terminated_unattributed';
-            } else if (probe.pidReused) {
-              verdict = 'pid_reused_detected';
-            } else {
-              const killed = this.osDelegate.kill(session.pid);
-              const postProbe = this.osDelegate.probe(session.pid, session.process_start_time_ms);
-              if (killed && !postProbe.alive) {
-                verdict = 'forge_kill_confirmed';
-              } else {
-                verdict = 'unconfirmed_orphan';
-              }
-            }
-          } else {
-            // Default when no delegate provided: process absent
-            verdict = 'terminated_unattributed';
-          }
-        }
-
-        cleanupSummaries[session.id] = {
+        const verdict = resolveProcessVerdict(
+          session.pid,
+          session.process_start_time_ms,
+          'not_applicable',
+        );
+        cleanupSummaries[`terminal:${session.id}`] = {
           targetId: session.id,
           targetType: 'terminal_session',
           pid: session.pid,
           processStartTimeMs: session.process_start_time_ms,
+          verdict,
+        };
+      }
+
+      // 1B. Open command executions (tracked independently from terminal sessions)
+      const openCommands = this.db
+        .prepare(
+          `SELECT id, pid, process_start_time_ms FROM command_executions
+           WHERE ended_at IS NULL`,
+        )
+        .all() as Array<{ id: string; pid: number | null; process_start_time_ms: number | null }>;
+
+      for (const cmd of openCommands) {
+        // If PID is missing on an unfinished command_execution, we cannot establish safe termination
+        const verdict = resolveProcessVerdict(
+          cmd.pid,
+          cmd.process_start_time_ms,
+          'unconfirmed_orphan',
+        );
+        cleanupSummaries[`command:${cmd.id}`] = {
+          targetId: cmd.id,
+          targetType: 'command_execution',
+          pid: cmd.pid,
+          processStartTimeMs: cmd.process_start_time_ms,
+          verdict,
+        };
+      }
+
+      // 1C. Active browser sessions (never mark closed without delegate verification)
+      const openBrowsers = this.db
+        .prepare(
+          `SELECT id, driver_type FROM browser_sessions
+           WHERE status = 'active'`,
+        )
+        .all() as Array<{ id: string; driver_type: string }>;
+
+      for (const browser of openBrowsers) {
+        let verdict: TerminationState = 'unconfirmed_orphan';
+        if (this.browserCloseDelegate) {
+          try {
+            const closedOk = await this.browserCloseDelegate(browser.id, browser.driver_type);
+            verdict = closedOk ? 'forge_kill_confirmed' : 'unconfirmed_orphan';
+          } catch {
+            verdict = 'unconfirmed_orphan';
+          }
+        }
+        cleanupSummaries[`browser:${browser.id}`] = {
+          targetId: browser.id,
+          targetType: 'browser_session',
+          pid: null,
+          processStartTimeMs: null,
           verdict,
         };
       }
@@ -236,47 +310,59 @@ export class RecoveryService {
           )
           .run(recoveryId, txTime);
 
-        // 3. Reconcile open terminal_sessions based on Stage 1 cleanup summaries
-        for (const [sessionId, summary] of Object.entries(cleanupSummaries)) {
-          let sessionStatus: string;
-          if (summary.verdict === 'forge_kill_confirmed') {
-            sessionStatus = 'killed';
-          } else if (summary.verdict === 'unconfirmed_orphan') {
-            sessionStatus = 'unconfirmed_orphan';
-          } else {
-            sessionStatus = 'exited';
-          }
+        // 3. Reconcile Stage 1 targets independently using their actual OS probe/kill verdicts
+        for (const summary of Object.values(cleanupSummaries)) {
+          if (summary.targetType === 'terminal_session') {
+            let sessionStatus: 'killed' | 'unconfirmed_orphan' | 'exited';
+            if (summary.verdict === 'forge_kill_confirmed') {
+              sessionStatus = 'killed';
+            } else if (summary.verdict === 'unconfirmed_orphan') {
+              sessionStatus = 'unconfirmed_orphan';
+            } else {
+              sessionStatus = 'exited';
+            }
 
-          this.db
-            .prepare(
-              `UPDATE terminal_sessions
-               SET status = ?,
-                   termination_state = ?,
-                   ended_at = COALESCE(ended_at, ?)
-               WHERE id = ?`,
-            )
-            .run(sessionStatus, summary.verdict, txTime, sessionId);
+            this.db
+              .prepare(
+                `UPDATE terminal_sessions
+                 SET status = ?,
+                     termination_state = ?,
+                     ended_at = COALESCE(ended_at, ?)
+                 WHERE id = ?`,
+              )
+              .run(sessionStatus, summary.verdict, txTime, summary.targetId);
+          } else if (summary.targetType === 'command_execution') {
+            this.db
+              .prepare(
+                `UPDATE command_executions
+                 SET termination_state = ?,
+                     ended_at = COALESCE(ended_at, ?)
+                 WHERE id = ? AND ended_at IS NULL`,
+              )
+              .run(summary.verdict, txTime, summary.targetId);
+          } else {
+            // browser_session: never claim 'closed' without verified teardown evidence
+            if (summary.verdict === 'forge_kill_confirmed') {
+              this.db
+                .prepare(
+                  `UPDATE browser_sessions
+                   SET status = 'closed', closed_at = COALESCE(closed_at, ?)
+                   WHERE id = ?`,
+                )
+                .run(txTime, summary.targetId);
+            } else {
+              this.db
+                .prepare(
+                  `UPDATE browser_sessions
+                   SET status = 'unconfirmed_orphan', closed_at = NULL
+                   WHERE id = ?`,
+                )
+                .run(summary.targetId);
+            }
+          }
         }
 
-        // Close any remaining active browser sessions
-        this.db
-          .prepare(
-            `UPDATE browser_sessions
-             SET status = 'closed', closed_at = ?
-             WHERE status = 'active'`,
-          )
-          .run(txTime);
-
-        // Close open command executions
-        this.db
-          .prepare(
-            `UPDATE command_executions
-             SET termination_state = 'terminated_unattributed', ended_at = ?
-             WHERE ended_at IS NULL`,
-          )
-          .run(txTime);
-
-        // 4. Record audit log
+        // 4. Record durable audit log
         if (this.auditLogger) {
           this.auditLogger.log({
             actor: 'system',
@@ -291,7 +377,7 @@ export class RecoveryService {
           });
         }
 
-        // Advance to Stage 3
+        // 5. Advance to Stage 3
         this.db
           .prepare(
             `UPDATE daemon_recovery_runs
@@ -301,7 +387,7 @@ export class RecoveryService {
           .run(txTime, recoveryId);
       });
 
-      stage2Tx();
+      stage2Tx.immediate();
       recoveryRow.stage = 'thread_repair_pending';
     }
 
@@ -312,7 +398,6 @@ export class RecoveryService {
       const stage3Tx = this.db.transaction(() => {
         const txTime = Date.now();
 
-        // Find all uncompacted messages
         const uncompactedMessages = this.db
           .prepare(
             `SELECT id, thread_id, seq, content_json FROM messages
@@ -321,7 +406,6 @@ export class RecoveryService {
           )
           .all() as Array<{ id: string; thread_id: string; seq: number; content_json: string }>;
 
-        // Group by thread
         const threadMessages = new Map<
           string,
           Array<{ id: string; seq: number; content_json: string }>
@@ -332,7 +416,6 @@ export class RecoveryService {
           threadMessages.set(msg.thread_id, list);
         }
 
-        // Scan for unpaired tool_use blocks
         for (const [threadId, msgs] of threadMessages.entries()) {
           const pairedCallIds = new Set<string>();
           const toolUseBlocks: Array<{ callId: string; toolName: string }> = [];
@@ -359,11 +442,9 @@ export class RecoveryService {
             }
           }
 
-          // Unpaired tool_use blocks needing synthetic error tool_result
           const unpaired = toolUseBlocks.filter((b) => !pairedCallIds.has(b.callId));
 
           if (unpaired.length > 0) {
-            // Get current max seq for thread
             const maxSeqRow = this.db
               .prepare('SELECT COALESCE(MAX(seq), -1) as max_seq FROM messages WHERE thread_id = ?')
               .get(threadId) as { max_seq: number };
@@ -392,7 +473,6 @@ export class RecoveryService {
           }
         }
 
-        // Complete recovery
         this.db
           .prepare(
             `UPDATE daemon_recovery_runs
@@ -402,7 +482,7 @@ export class RecoveryService {
           .run(txTime, txTime, recoveryId);
       });
 
-      stage3Tx();
+      stage3Tx.immediate();
     }
 
     return {
